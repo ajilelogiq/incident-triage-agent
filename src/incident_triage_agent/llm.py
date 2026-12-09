@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from google import genai
+from google.genai import errors as genai_errors
+from pydantic import ValidationError
 
 from incident_triage_agent.models import IncidentBrief
 
@@ -18,6 +20,29 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 class MissingApiKeyError(RuntimeError):
     """Raised when --live mode is invoked without a Google AI Studio GEMINI_API_KEY."""
+
+
+class GeminiAPIError(RuntimeError):
+    """Raised when a live Gemini Interactions API call or structured response fails."""
+
+
+def _clean_secret(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
 
 
 def _read_key_from_dotenv(dotenv_path: Path | None = None) -> str | None:
@@ -32,6 +57,8 @@ def _read_key_from_dotenv(dotenv_path: Path | None = None) -> str | None:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
         if key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
             cleaned = value.strip().strip("'\"")
             if cleaned and cleaned != "your-google-ai-studio-api-key-here":
@@ -42,9 +69,9 @@ def _read_key_from_dotenv(dotenv_path: Path | None = None) -> str | None:
 def resolve_gemini_api_key(api_key: str | None = None, dotenv_path: Path | None = None) -> str:
     """Resolves a Gemini API key from explicit input, environment variables, or local .env."""
     resolved = (
-        api_key
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
+        _clean_secret(api_key)
+        or _clean_secret(os.environ.get("GEMINI_API_KEY"))
+        or _clean_secret(os.environ.get("GOOGLE_API_KEY"))
         or _read_key_from_dotenv(dotenv_path)
     )
     if not resolved:
@@ -80,17 +107,30 @@ class GeminiLLMCaller:
         Submits the normalized telemetry prompt to Gemini and parses the JSON response
         directly into the target Pydantic model.
         """
-        interaction = self._client.interactions.create(
-            model=self.model,
-            input=prompt,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": schema.model_json_schema(),
-            },
-        )
-        output_text = getattr(interaction, "output_text", None)
-        if not output_text:
-            raise ValueError("Gemini interaction returned an empty output_text payload.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Prompt must be a non-empty string.")
 
-        return schema.model_validate_json(output_text)
+        try:
+            interaction = self._client.interactions.create(
+                model=self.model,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema.model_json_schema(),
+                },
+            )
+        except genai_errors.APIError as err:
+            raise GeminiAPIError(f"Gemini Interactions API error ({self.model}): {err}") from err
+        except Exception as err:
+            raise GeminiAPIError(f"Gemini Interactions request failed ({self.model}): {err}") from err
+
+        output_text = getattr(interaction, "output_text", None)
+        cleaned_text = _strip_json_fences(output_text) if isinstance(output_text, str) else ""
+        if not cleaned_text:
+            raise GeminiAPIError("Gemini interaction returned an empty output_text payload.")
+
+        try:
+            return schema.model_validate_json(cleaned_text)
+        except ValidationError as err:
+            raise GeminiAPIError(f"Gemini response failed {schema.__name__} schema validation: {err}") from err

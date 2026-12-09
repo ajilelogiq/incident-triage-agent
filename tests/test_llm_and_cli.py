@@ -10,6 +10,7 @@ import pytest
 
 from incident_triage_agent import (
     DEFAULT_GEMINI_MODEL,
+    GeminiAPIError,
     GeminiLLMCaller,
     HallucinationViolationError,
     IncidentBrief,
@@ -197,3 +198,101 @@ def test_cli_normalize_only_and_dedup(tmp_path, capsys):
     assert payload["summary"]["quarantined_events"] == 1
     assert len(payload["timeline"]) == 1
     assert len(payload["quarantine"]) == 1
+
+
+def test_resolve_api_key_strips_whitespace_and_export_prefix(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text('export GOOGLE_API_KEY="exported-key-456"\n', encoding="utf-8")
+
+    assert resolve_gemini_api_key(api_key="   ", dotenv_path=dotenv) == "exported-key-456"
+
+
+def test_gemini_llm_caller_strips_json_fences_and_wraps_errors():
+    expected_brief = _make_sample_brief()
+    fenced_client = SimpleNamespace(
+        interactions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(output_text=f"```json\n{expected_brief.model_dump_json()}\n```")
+        )
+    )
+    caller = GeminiLLMCaller(client=fenced_client)
+    assert caller("Analyze telemetry", IncidentBrief).incident_id == "INC-GEMINI-01"
+
+    with pytest.raises(ValueError, match="non-empty"):
+        caller("   ", IncidentBrief)
+
+    empty_client = SimpleNamespace(
+        interactions=SimpleNamespace(create=lambda **kwargs: SimpleNamespace(output_text="   "))
+    )
+    with pytest.raises(GeminiAPIError, match="empty output_text"):
+        GeminiLLMCaller(client=empty_client)("Analyze telemetry", IncidentBrief)
+
+    bad_json_client = SimpleNamespace(
+        interactions=SimpleNamespace(create=lambda **kwargs: SimpleNamespace(output_text="{not-valid-json}"))
+    )
+    with pytest.raises(GeminiAPIError, match="schema validation"):
+        GeminiLLMCaller(client=bad_json_client)("Analyze telemetry", IncidentBrief)
+
+    def _boom(**kwargs):
+        raise RuntimeError("upstream 503")
+
+    failing_client = SimpleNamespace(interactions=SimpleNamespace(create=_boom))
+    with pytest.raises(GeminiAPIError, match="upstream 503"):
+        GeminiLLMCaller(client=failing_client)("Analyze telemetry", IncidentBrief)
+
+
+def test_cli_normalize_only_output_keeps_stdout_pure_json(tmp_path, capsys):
+    telemetry_file = tmp_path / "single.jsonl"
+    telemetry_file.write_text(
+        json.dumps(
+            {
+                "category": "auth",
+                "timestamp": "2026-11-14T14:15:10Z",
+                "user_id": "svc-admin@corp.example",
+                "source_ip": "203.0.113.42",
+                "action": "mfa_challenge",
+                "success": False,
+                "geo_location": "São Paulo, BR",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_json = tmp_path / "normalized.json"
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--file", str(telemetry_file), "--normalize-only", "--output", str(out_json)])
+
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["summary"]["clean_events"] == 1
+    assert "[OUTPUT] Wrote JSON report" in captured.err
+    assert json.loads(out_json.read_text(encoding="utf-8")) == parsed
+
+
+def test_cli_error_paths_exit_cleanly(tmp_path, monkeypatch, capsys):
+    bad_pqc = tmp_path / "bad_pqc.json"
+    bad_pqc.write_text("{invalid json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main(["--pqc-audit", "--file", str(bad_pqc)])
+    assert exc.value.code == 2
+    assert "[ERROR]" in capsys.readouterr().err
+
+    bad_utf8 = tmp_path / "bad.jsonl"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x00")
+    with pytest.raises(SystemExit) as exc:
+        main(["--file", str(bad_utf8)])
+    assert exc.value.code == 2
+    assert "[ERROR]" in capsys.readouterr().err
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+    monkeypatch.setattr(
+        "incident_triage_agent.GeminiLLMCaller",
+        lambda model: lambda prompt, schema: (_ for _ in ()).throw(GeminiAPIError("simulated API failure")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["--live"])
+    assert exc.value.code == 1
+    assert "[ERROR] simulated API failure" in capsys.readouterr().err

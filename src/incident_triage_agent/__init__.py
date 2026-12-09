@@ -22,6 +22,7 @@ from incident_triage_agent.guardrails import (
 )
 from incident_triage_agent.llm import (
     DEFAULT_GEMINI_MODEL,
+    GeminiAPIError,
     GeminiLLMCaller,
     MissingApiKeyError,
 )
@@ -94,6 +95,7 @@ __all__ = [
     "ScenarioEvalResult",
     "ALL_SCENARIOS",
     # Milestone 4: Live Gemini Adapter & CLI
+    "GeminiAPIError",
     "GeminiLLMCaller",
     "MissingApiKeyError",
     "DEFAULT_GEMINI_MODEL",
@@ -257,11 +259,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_optional_output(output_path: Path | None, content: str) -> None:
+def _write_optional_output(
+    output_path: Path | None,
+    content: str,
+    *,
+    label: str = "Markdown report",
+    stream: object | None = None,
+) -> None:
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(content, encoding="utf-8")
-        print(f"\n[OUTPUT] Wrote Markdown report to {output_path}")
+        print(f"\n[OUTPUT] Wrote {label} to {output_path}", file=stream or sys.stdout)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -284,7 +292,7 @@ def main(argv: list[str] | None = None) -> None:
                 if args.file is not None
                 else PQCAuditor.audit_inventory(PQCAuditor.DEFAULT_SAMPLE_ASSETS)
             )
-        except FileNotFoundError as err:
+        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError) as err:
             print(f"[ERROR] {err}", file=sys.stderr)
             sys.exit(2)
         markdown_pqc = PQCAuditor.render_markdown(report)
@@ -308,7 +316,11 @@ def main(argv: list[str] | None = None) -> None:
         print("================================================================================\n")
         print("Executing 10-scenario synthetic evaluation battery...")
         evaluator = IncidentEvaluator()
-        scorecard = evaluator.evaluate_all(llm_caller=llm_caller)
+        try:
+            scorecard = evaluator.evaluate_all(llm_caller=llm_caller)
+        except (GeminiAPIError, ValueError) as err:
+            print(f"[ERROR] {err}", file=sys.stderr)
+            sys.exit(1)
         markdown_scorecard = evaluator.render_markdown_scorecard(scorecard, engine_label=engine_label)
         print("\n" + markdown_scorecard)
         _write_optional_output(args.output, markdown_scorecard)
@@ -327,7 +339,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.file is not None:
         try:
             normalizer.ingest_file(args.file)
-        except FileNotFoundError as err:
+        except (FileNotFoundError, OSError, UnicodeDecodeError) as err:
             print(f"[ERROR] {err}", file=sys.stderr)
             sys.exit(2)
         if not args.normalize_only:
@@ -351,7 +363,7 @@ def main(argv: list[str] | None = None) -> None:
             default=str,
         )
         print(payload)
-        _write_optional_output(args.output, payload)
+        _write_optional_output(args.output, payload, label="JSON report", stream=sys.stderr)
         sys.exit(0)
 
     print(f"    - Clean Valid Events:        {summary['clean_events']}")
@@ -394,6 +406,9 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     except HallucinationViolationError as err:
         print(f"\n[GUARDRAIL BLOCKED] {err}", file=sys.stderr)
+        sys.exit(1)
+    except (GeminiAPIError, ValueError) as err:
+        print(f"\n[ERROR] {err}", file=sys.stderr)
         sys.exit(1)
 
     print(f"    - Correlated Severity:       {brief.severity.value}")
