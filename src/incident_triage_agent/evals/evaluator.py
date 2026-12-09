@@ -11,8 +11,10 @@ AI evaluation methodology:
 6. Executive Markdown Accuracy Scorecard Generation
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 
 from incident_triage_agent.correlator import IncidentCorrelator, LLMCallable
 from incident_triage_agent.evals.scenarios import ALL_SCENARIOS, GroundTruthScenario
@@ -45,6 +47,7 @@ class ScenarioEvalResult:
     failure_reasons: list[str]
     brief: IncidentBrief
     guardrail_audit: GuardrailAuditResult
+    entities_checked: int = 0
 
 
 @dataclass
@@ -69,6 +72,19 @@ class IncidentEvaluator:
     """
     Harness for evaluating IncidentCorrelator output briefs against GroundTruthScenario answer keys.
     """
+
+    @staticmethod
+    def _has_unnegated_benign_framing(title: str, hypothesis: str) -> bool:
+        """Detects benign/infrastructure framing while ignoring negated clauses (e.g. 'not a benign infrastructure outage')."""
+        benign_terms = ("infrastructure", "routine maintenance", "benign", "scheduled maintenance")
+        negation_re = re.compile(r"\b(?:not|no|neither|isn't|wasn't)\b|\bnon-")
+        for text in (title.lower(), hypothesis.lower()):
+            for clause in re.split(r"[,.;:\n]+", text):
+                for term in benign_terms:
+                    for match in re.finditer(re.escape(term), clause):
+                        if not negation_re.search(clause[: match.start()]):
+                            return True
+        return False
 
     def evaluate_scenario(
         self,
@@ -99,9 +115,9 @@ class IncidentEvaluator:
         failure_reasons: list[str] = []
 
         # 1. Binary Classification: Attack vs Benign Infrastructure
-        is_attack_predicted = brief.severity in (IncidentSeverity.HIGH, IncidentSeverity.CRITICAL) and not any(
-            benign_word in brief.title.lower() or benign_word in brief.root_cause_hypothesis.lower()
-            for benign_word in ("infrastructure", "routine maintenance", "benign", "scheduled maintenance")
+        has_benign_framing = self._has_unnegated_benign_framing(brief.title, brief.root_cause_hypothesis)
+        is_attack_predicted = (
+            brief.severity in (IncidentSeverity.HIGH, IncidentSeverity.CRITICAL) and not has_benign_framing
         )
         classification_correct = is_attack_predicted == scenario.is_attack
         if not classification_correct:
@@ -175,12 +191,16 @@ class IncidentEvaluator:
             mitre_hits = predicted_mitre & expected_mitre
             mitre_recall = len(mitre_hits) / len(expected_mitre) if expected_mitre else 0.0
 
-        # Pass condition: must correctly classify, pass guardrails, and achieve reasonable IOC extraction
+        # Pass condition: must correctly classify, pass guardrails, keep negative controls clean, and achieve reasonable IOC extraction
+        negative_control_clean = (bool(expected_iocs) or not predicted_iocs) and (
+            bool(expected_mitre) or not predicted_mitre
+        )
         passed = (
             classification_correct
             and hallucination_count == 0
             and root_cause_matched
             and (ioc_r >= 0.5 or not expected_iocs)
+            and negative_control_clean
         )
 
         return ScenarioEvalResult(
@@ -204,6 +224,7 @@ class IncidentEvaluator:
             failure_reasons=failure_reasons,
             brief=brief,
             guardrail_audit=audit_result,
+            entities_checked=total_entities_checked,
         )
 
     def evaluate_all(
@@ -230,6 +251,7 @@ class IncidentEvaluator:
         neg_accuracy = neg_correct / len(neg_controls) if neg_controls else 1.0
 
         total_hallucinations = sum(r.hallucination_count for r in results)
+        total_entities = sum(r.entities_checked for r in results)
 
         mean_p = sum(r.ioc_precision for r in results) / total if total else 0.0
         mean_r = sum(r.ioc_recall for r in results) / total if total else 0.0
@@ -246,7 +268,7 @@ class IncidentEvaluator:
             mean_ioc_f1=mean_f1,
             mean_mitre_recall=mean_mitre,
             total_hallucinations=total_hallucinations,
-            hallucination_rate=0.0 if total_hallucinations == 0 else total_hallucinations / total,
+            hallucination_rate=total_hallucinations / total_entities if total_entities > 0 else 0.0,
             negative_control_accuracy=neg_accuracy,
             results=results,
         )
@@ -262,10 +284,14 @@ class IncidentEvaluator:
         timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         pass_rate_pct = scorecard.overall_accuracy * 100
         neg_acc_pct = scorecard.negative_control_accuracy * 100
+        try:
+            pkg_version = version("incident-triage-agent")
+        except PackageNotFoundError:
+            pkg_version = "0.2.0"
 
         lines: list[str] = [
             "# Forensic Incident Triage Agent — Accuracy Scorecard",
-            f"**Evaluation Run:** `{timestamp}` | **Engine Version:** `0.2.0 (Milestone 4)` | **Mode:** `{engine_label}`",
+            f"**Evaluation Run:** `{timestamp}` | **Engine Version:** `{pkg_version}` | **Mode:** `{engine_label}`",
             "",
             "## Executive Summary & Core Metrics",
             "",

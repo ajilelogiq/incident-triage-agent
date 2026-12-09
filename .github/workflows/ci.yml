@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Astral uv
         uses: astral-sh/setup-uv@v5
@@ -32,6 +34,11 @@ jobs:
 
       - name: Run Ruff Format Check
         run: uv run ruff format --check
+
+      - name: Run Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run Pytest Test Suite
         run: uv run pytest
