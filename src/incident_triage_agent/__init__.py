@@ -33,6 +33,16 @@ from incident_triage_agent.models import (
     PrioritizedAction,
 )
 from incident_triage_agent.normalizer import LogNormalizer
+from incident_triage_agent.pqc_audit import (
+    CryptoAssetKind,
+    CryptoAssetMetadata,
+    MigrationPriority,
+    PQCAuditor,
+    PqcAuditReport,
+    PqcFinding,
+    PqcReadinessStatus,
+    QuantumThreatVector,
+)
 from incident_triage_agent.prompt_guard import (
     PromptGuard,
     PromptGuardReport,
@@ -94,6 +104,15 @@ __all__ = [
     "PromptInjectionError",
     "PromptInjectionFinding",
     "SecretRedaction",
+    # Milestone 6: Post-Quantum Cryptography (PQC) & Crypto-Agility Audit
+    "PQCAuditor",
+    "CryptoAssetKind",
+    "CryptoAssetMetadata",
+    "MigrationPriority",
+    "PqcAuditReport",
+    "PqcFinding",
+    "PqcReadinessStatus",
+    "QuantumThreatVector",
 ]
 
 DEFAULT_SYNTHETIC_STREAM: list[dict] = [
@@ -213,6 +232,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Abort triage with PromptInjectionError if PromptGuard detects indirect prompt injection in telemetry.",
     )
     parser.add_argument(
+        "--pqc-audit",
+        action="store_true",
+        help="Run the Post-Quantum Cryptography (PQC) & Crypto-Agility Readiness Audit (uses --file JSON if provided, else built-in sample inventory).",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         type=Path,
@@ -238,6 +262,24 @@ def main(argv: list[str] | None = None) -> None:
     - --live: routes correlation through the live Google Gemini Interactions API adapter.
     """
     args = build_parser().parse_args(argv)
+
+    if args.pqc_audit:
+        print("================================================================================")
+        print("  INCIDENT TRIAGE AGENT - PQC & CRYPTO-AGILITY READINESS AUDIT")
+        print("================================================================================\n")
+        try:
+            report = (
+                PQCAuditor.audit_file(args.file)
+                if args.file is not None
+                else PQCAuditor.audit_inventory(PQCAuditor.DEFAULT_SAMPLE_ASSETS)
+            )
+        except FileNotFoundError as err:
+            print(f"[ERROR] {err}", file=sys.stderr)
+            sys.exit(2)
+        markdown_pqc = PQCAuditor.render_markdown(report)
+        print(markdown_pqc)
+        _write_optional_output(args.output, markdown_pqc)
+        sys.exit(0)
 
     llm_caller: LLMCallable | None = None
     engine_label = "Deterministic Heuristic Fallback"
