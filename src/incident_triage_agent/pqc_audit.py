@@ -1,23 +1,32 @@
 """
 Milestone 6: Post-Quantum Cryptography (PQC) & Crypto-Agility Readiness Scanner.
 
-Audits X.509 certificates, TLS handshake suites, SAML/JWT signing algorithms,
-SSH endpoints, KMS/data-at-rest envelope keys, and code-signing artifacts
-against Shor's algorithm (asymmetric RSA/ECC/DH break), Grover's algorithm
-(symmetric key-strength halving), classical weaknesses, and Harvest Now,
-Decrypt Later (HNDL) risk, producing a prioritized NIST PQC migration plan
-(FIPS 203 ML-KEM / FIPS 204 ML-DSA) and crypto-agility assessment.
+Audits X.509 certificates (including full PEM chains), TLS handshake suites,
+SAML XML assertions, JWT tokens, SSH endpoints/public keys, KMS/data-at-rest
+envelope keys, and code-signing artifacts against Shor's algorithm, Grover's
+algorithm, classical weaknesses, and Harvest Now, Decrypt Later (HNDL) risk.
 """
 
 import base64
+import binascii
+import datetime as dt
 import json
+import re
+import socket
+import ssl
 import xml.etree.ElementTree as ET
 from enum import StrEnum
 from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+MAX_AUDIT_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap for local artifact reads
+
+
+class PqcAuditError(ValueError):
+    """Raised when a cryptographic artifact or inventory cannot be safely parsed."""
 
 
 class CryptoAssetKind(StrEnum):
@@ -66,6 +75,7 @@ class CryptoAssetMetadata(BaseModel):
     data_retention_years: int = Field(default=0, ge=0)
     automated_rotation: bool | None = None
     cert_validity_days: int | None = Field(default=None, ge=0)
+    is_expired: bool = False
 
 
 class PqcFinding(BaseModel):
@@ -107,7 +117,6 @@ _CLASSICAL_WEAK_TOKENS = (
     "DES",
     "TLS 1.0",
     "TLS 1.1",
-    "RSA-1024",
     "SSH-RSA",
     "ALG:NONE",
 )
@@ -140,6 +149,8 @@ _PQC_KEX_TOKENS = ("ML-KEM", "MLKEM", "KYBER", "SNTRUP761")
 _PQC_SIG_TOKENS = ("ML-DSA", "MLDSA", "SLH-DSA", "DILITHIUM", "FALCON")
 _GROVER_WEAK_SYMMETRIC = ("AES-128", "AES128", "HS256")
 _QUANTUM_SAFE_SYMMETRIC = ("AES-256", "AES256", "CHACHA20-POLY1305", "HS512")
+_WEAK_KEYSIZE_RE = re.compile(r"\b(?:RSA|DSA)-(\d+)\b", re.IGNORECASE)
+_XML_UNSAFE_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def _contains_any(value: str | None, tokens: tuple[str, ...]) -> bool:
@@ -147,6 +158,19 @@ def _contains_any(value: str | None, tokens: tuple[str, ...]) -> bool:
         return False
     upper = value.upper()
     return any(token in upper for token in tokens)
+
+
+def _has_undersized_rsa_or_dsa(value: str | None) -> str | None:
+    """Return the weak primitive string if an RSA/DSA key is below 2048 bits."""
+    if not value:
+        return None
+    cleaned = value.upper()
+    for pqc_token in _PQC_KEX_TOKENS + _PQC_SIG_TOKENS:
+        cleaned = cleaned.replace(pqc_token, "")
+    for match in _WEAK_KEYSIZE_RE.finditer(cleaned):
+        if int(match.group(1)) < 2048:
+            return match.group(0).upper()
+    return None
 
 
 def _contains_shor_token(value: str | None) -> bool:
@@ -157,6 +181,36 @@ def _contains_shor_token(value: str | None) -> bool:
     for pqc_token in _PQC_KEX_TOKENS + _PQC_SIG_TOKENS:
         cleaned = cleaned.replace(pqc_token, "")
     return any(token in cleaned for token in _SHOR_TOKENS)
+
+
+def _cert_to_metadata(cert: x509.Certificate, asset_id: str, name: str) -> CryptoAssetMetadata:
+    pub_key = cert.public_key()
+    if isinstance(pub_key, rsa.RSAPublicKey):
+        key_desc = f"RSA-{pub_key.key_size}"
+    elif isinstance(pub_key, ec.EllipticCurvePublicKey):
+        key_desc = f"ECDSA-{pub_key.curve.name.upper()}"
+    elif isinstance(pub_key, ed25519.Ed25519PublicKey):
+        key_desc = "ED25519"
+    elif isinstance(pub_key, ed448.Ed448PublicKey):
+        key_desc = "ED448"
+    elif isinstance(pub_key, dsa.DSAPublicKey):
+        key_desc = f"DSA-{pub_key.key_size}"
+    else:
+        key_desc = type(pub_key).__name__
+
+    sig_hash = cert.signature_hash_algorithm.name.upper() if cert.signature_hash_algorithm else "UNKNOWN"
+    validity_days = max(0, (cert.not_valid_after_utc - cert.not_valid_before_utc).days)
+    is_expired = cert.not_valid_after_utc < dt.datetime.now(dt.UTC)
+
+    return CryptoAssetMetadata(
+        asset_id=asset_id,
+        name=name,
+        kind=CryptoAssetKind.X509_CERT,
+        signature_algorithm=f"{key_desc}-{sig_hash}",
+        hash_algorithm=sig_hash,
+        cert_validity_days=validity_days,
+        is_expired=is_expired,
+    )
 
 
 class PQCAuditor:
@@ -249,33 +303,30 @@ class PQCAuditor:
         asset_id: str = "X509-PEM-01",
         name: str = "X.509 Certificate",
     ) -> CryptoAssetMetadata:
-        """Parse a PEM-encoded X.509 certificate into normalized CryptoAssetMetadata."""
-        cert = x509.load_pem_x509_certificate(pem_bytes)
-        pub_key = cert.public_key()
-        if isinstance(pub_key, rsa.RSAPublicKey):
-            key_desc = f"RSA-{pub_key.key_size}"
-        elif isinstance(pub_key, ec.EllipticCurvePublicKey):
-            key_desc = f"ECDSA-{pub_key.curve.name.upper()}"
-        elif isinstance(pub_key, ed25519.Ed25519PublicKey):
-            key_desc = "ED25519"
-        elif isinstance(pub_key, ed448.Ed448PublicKey):
-            key_desc = "ED448"
-        elif isinstance(pub_key, dsa.DSAPublicKey):
-            key_desc = f"DSA-{pub_key.key_size}"
-        else:
-            key_desc = type(pub_key).__name__
+        """Parse the leaf X.509 certificate from PEM bytes into CryptoAssetMetadata."""
+        certs = cls.parse_x509_pem_chain(pem_bytes, asset_id=asset_id, name=name)
+        return certs[0]
 
-        sig_hash = cert.signature_hash_algorithm.name.upper() if cert.signature_hash_algorithm else "UNKNOWN"
-        validity_days = max(0, (cert.not_valid_after_utc - cert.not_valid_before_utc).days)
-
-        return CryptoAssetMetadata(
-            asset_id=asset_id,
-            name=name,
-            kind=CryptoAssetKind.X509_CERT,
-            signature_algorithm=f"{key_desc}-{sig_hash}",
-            hash_algorithm=sig_hash,
-            cert_validity_days=validity_days,
-        )
+    @classmethod
+    def parse_x509_pem_chain(
+        cls,
+        pem_bytes: bytes,
+        asset_id: str = "X509-PEM",
+        name: str = "X.509 Certificate",
+    ) -> list[CryptoAssetMetadata]:
+        """Parse all X.509 certificates in a PEM bundle (leaf + intermediate/root chain)."""
+        try:
+            certs = x509.load_pem_x509_certificates(pem_bytes)
+        except Exception as err:
+            raise PqcAuditError(f"Invalid PEM X.509 certificate data: {err}") from err
+        if not certs:
+            raise PqcAuditError("No X.509 certificates found in PEM input.")
+        if len(certs) == 1:
+            return [_cert_to_metadata(certs[0], asset_id=asset_id, name=name)]
+        return [
+            _cert_to_metadata(cert, asset_id=f"{asset_id}-{idx}", name=f"{name} (cert {idx})")
+            for idx, cert in enumerate(certs, start=1)
+        ]
 
     @classmethod
     def parse_jwt_token(
@@ -286,11 +337,17 @@ class PQCAuditor:
     ) -> CryptoAssetMetadata:
         """Decode a compact JWT header and map its signing algorithm (`alg`) to CryptoAssetMetadata."""
         parts = token.strip().split(".")
-        if len(parts) < 2:
-            raise ValueError("Invalid JWT format: expected at least header.payload")
+        if len(parts) != 3 or not parts[0]:
+            raise PqcAuditError("Invalid compact JWT format: expected header.payload.signature.")
         header_b64 = parts[0]
         padded = header_b64 + "=" * (-len(header_b64) % 4)
-        header = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        try:
+            header = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise PqcAuditError(f"Malformed JWT header: {err}") from err
+        if not isinstance(header, dict):
+            raise PqcAuditError("JWT header must decode to a JSON object.")
+
         alg = str(header.get("alg", "none"))
         sig_alg = "ALG:NONE" if alg.lower() == "none" else alg
         sym_cipher = alg if alg.upper().startswith("HS") else None
@@ -313,8 +370,14 @@ class PQCAuditor:
         asset_id: str = "SAML-XML-01",
         name: str = "SAML Metadata / Assertion",
     ) -> CryptoAssetMetadata:
-        """Extract SignatureMethod and DigestMethod URIs from SAML XML into CryptoAssetMetadata."""
-        root = ET.fromstring(xml_text)
+        """Extract SignatureMethod and DigestMethod URIs from SAML XML (rejecting DOCTYPE/ENTITY)."""
+        if _XML_UNSAFE_DECL_RE.search(xml_text):
+            raise PqcAuditError("Rejected unsafe XML containing DOCTYPE or ENTITY declaration.")
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as err:
+            raise PqcAuditError(f"Malformed SAML XML: {err}") from err
+
         sig_uris: list[str] = []
         digest_uris: list[str] = []
         for elem in root.iter():
@@ -336,6 +399,66 @@ class PQCAuditor:
         )
 
     @classmethod
+    def parse_ssh_pubkey(
+        cls,
+        pubkey_line: str,
+        asset_id: str = "SSH-PUB-01",
+        name: str = "SSH Public Key",
+    ) -> CryptoAssetMetadata:
+        """Parse an OpenSSH public key line (`ssh-ed25519 ...`, `ssh-rsa ...`, `ecdsa-sha2-* ...`)."""
+        tokens = pubkey_line.strip().split()
+        if len(tokens) < 2:
+            raise PqcAuditError("Invalid OpenSSH public key format.")
+        key_type = tokens[0].lower()
+        if not key_type.startswith(("ssh-", "ecdsa-sha2-", "sk-")):
+            raise PqcAuditError(f"Unrecognized OpenSSH public key type: {key_type}")
+        return CryptoAssetMetadata(
+            asset_id=asset_id,
+            name=name,
+            kind=CryptoAssetKind.SSH_ENDPOINT,
+            signature_algorithm=key_type,
+        )
+
+    @classmethod
+    def probe_tls_endpoint(
+        cls,
+        host: str,
+        port: int = 443,
+        timeout_seconds: float = 5.0,
+    ) -> CryptoAssetMetadata:
+        """Connect to a live TLS endpoint, inspect negotiated cipher/version/cert, and return CryptoAssetMetadata."""
+        if not host or port <= 0 or port > 65535:
+            raise PqcAuditError(f"Invalid TLS target: {host}:{port}")
+        ctx = ssl.create_default_context()
+        try:
+            with socket.create_connection((host, port), timeout=timeout_seconds) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    cipher_info = ssock.cipher()
+                    tls_version = ssock.version()
+                    der_cert = ssock.getpeercert(binary_form=True)
+        except (OSError, ssl.SSLError) as err:
+            raise PqcAuditError(f"TLS handshake probe failed for {host}:{port}: {err}") from err
+
+        cipher_name = cipher_info[0] if cipher_info else None
+        cert_meta = (
+            _cert_to_metadata(x509.load_der_x509_certificate(der_cert), asset_id=f"TLS-{host}", name=f"{host}:{port}")
+            if der_cert
+            else None
+        )
+        return CryptoAssetMetadata(
+            asset_id=f"TLS-{host.upper()}",
+            name=f"{host}:{port}",
+            kind=CryptoAssetKind.TLS_HANDSHAKE,
+            key_exchange="ECDHE (negotiated)" if tls_version in ("TLSv1.2", "TLSv1.3") else None,
+            signature_algorithm=cert_meta.signature_algorithm if cert_meta else None,
+            symmetric_cipher=cipher_name,
+            hash_algorithm=cert_meta.hash_algorithm if cert_meta else None,
+            tls_version=tls_version.replace("TLSv", "TLS ") if tls_version else None,
+            cert_validity_days=cert_meta.cert_validity_days if cert_meta else None,
+            is_expired=cert_meta.is_expired if cert_meta else False,
+        )
+
+    @classmethod
     def audit_asset(cls, asset: CryptoAssetMetadata) -> PqcFinding:
         """Evaluate a single cryptographic asset for HNDL, Shor, Grover, classical weaknesses, and crypto-agility."""
         vulnerable: list[str] = []
@@ -344,6 +467,8 @@ class PQCAuditor:
         rationales: list[str] = []
         agility_notes: list[str] = []
 
+        if asset.is_expired:
+            agility_notes.append("Certificate is EXPIRED; rotate immediately.")
         if asset.automated_rotation is False:
             agility_notes.append("Manual/static key rotation slows PQC cutover; automate via ACME/KMS.")
         if asset.cert_validity_days is not None and asset.cert_validity_days > 365:
@@ -351,10 +476,14 @@ class PQCAuditor:
                 f"Long-lived {asset.cert_validity_days}-day certificate reduces crypto-agility; target <=90 days."
             )
 
+        undersized_sig = _has_undersized_rsa_or_dsa(asset.signature_algorithm)
+        undersized_kex = _has_undersized_rsa_or_dsa(asset.key_exchange)
         classical_weak = (
             _contains_any(asset.signature_algorithm, _CLASSICAL_WEAK_TOKENS)
             or _contains_any(asset.hash_algorithm, _CLASSICAL_WEAK_TOKENS)
             or _contains_any(asset.tls_version, _CLASSICAL_WEAK_TOKENS)
+            or undersized_sig is not None
+            or undersized_kex is not None
         )
         if classical_weak:
             if _contains_any(asset.hash_algorithm, ("SHA-1", "SHA1")) or _contains_any(
@@ -365,7 +494,11 @@ class PQCAuditor:
             if _contains_any(asset.tls_version, ("TLS 1.0", "TLS 1.1")):
                 vulnerable.append(asset.tls_version or "Legacy TLS")
                 rationales.append("Deprecated TLS version lacks modern AEAD and PQC hybrid support.")
-            if _contains_any(asset.signature_algorithm, ("RSA-1024", "SSH-RSA", "ALG:NONE")):
+            if undersized_sig or undersized_kex:
+                weak_sz = undersized_sig or undersized_kex or "RSA/DSA<2048"
+                vulnerable.append(weak_sz)
+                rationales.append(f"{weak_sz} is below the 2048-bit classical minimum and trivially broken by Shor's.")
+            if _contains_any(asset.signature_algorithm, ("SSH-RSA", "ALG:NONE", "MD5")):
                 vulnerable.append(asset.signature_algorithm or "Weak Signature")
                 rationales.append("Classically broken or unauthenticated signature algorithm.")
 
@@ -374,6 +507,9 @@ class PQCAuditor:
         sig_has_pqc = _contains_any(asset.signature_algorithm, _PQC_SIG_TOKENS)
         sig_has_shor = _contains_shor_token(asset.signature_algorithm)
         sym_grover_weak = _contains_any(asset.symmetric_cipher, _GROVER_WEAK_SYMMETRIC)
+        has_any_primitive = any(
+            [asset.key_exchange, asset.signature_algorithm, asset.symmetric_cipher, asset.hash_algorithm]
+        )
 
         hndl_exposed = False
         if kex_has_shor and not kex_has_pqc:
@@ -414,12 +550,19 @@ class PQCAuditor:
             or (kex_has_pqc and sig_has_shor and not sig_has_pqc)
         )
 
-        if not vulnerable and (
+        if not has_any_primitive:
+            status = PqcReadinessStatus.VULNERABLE_TRANSITIONAL
+            threat_vector = QuantumThreatVector.NONE
+            priority = MigrationPriority.MEDIUM
+            target = "Supply cryptographic primitives (KEX, signature, cipher) to verify PQC readiness"
+            std = "NIST SP 800-57 / FIPS 203 / FIPS 204"
+            rationale = "Insufficient cryptographic metadata to verify quantum readiness."
+        elif not vulnerable and (
             kex_has_pqc or sig_has_pqc or _contains_any(asset.symmetric_cipher, _QUANTUM_SAFE_SYMMETRIC)
         ):
             status = PqcReadinessStatus.HYBRID_TRANSITION if is_hybrid else PqcReadinessStatus.QUANTUM_SAFE
             threat_vector = QuantumThreatVector.NONE
-            priority = MigrationPriority.LOW
+            priority = MigrationPriority.HIGH if asset.is_expired else MigrationPriority.LOW
             target = (
                 "Maintain crypto-agility; complete pure ML-DSA cutover when ecosystem supports"
                 if is_hybrid
@@ -446,13 +589,13 @@ class PQCAuditor:
             else:
                 threat_vector = QuantumThreatVector.GROVER_SYMMETRIC
 
-            if hndl_exposed or classical_weak:
+            if hndl_exposed or classical_weak or asset.is_expired:
                 status = (
                     PqcReadinessStatus.VULNERABLE_HNDL if hndl_exposed else PqcReadinessStatus.VULNERABLE_TRANSITIONAL
                 )
                 priority = (
                     MigrationPriority.CRITICAL
-                    if (classical_weak or asset.data_retention_years >= 5)
+                    if (classical_weak or asset.is_expired or asset.data_retention_years >= 5)
                     else MigrationPriority.HIGH
                 )
             elif threat_vector == QuantumThreatVector.SHOR_ASYMMETRIC:
@@ -474,7 +617,7 @@ class PQCAuditor:
             threat_vector=threat_vector,
             hndl_exposed=hndl_exposed,
             priority=priority,
-            vulnerable_primitives=vulnerable,
+            vulnerable_primitives=list(dict.fromkeys(vulnerable)),
             agility_notes=agility_notes,
             recommended_target=target,
             nist_standard=std,
@@ -507,9 +650,12 @@ class PQCAuditor:
         for finding in sorted(findings, key=lambda f: priority_order[f.priority]):
             if finding.status != PqcReadinessStatus.QUANTUM_SAFE:
                 agility_suffix = f" | Agility: {' '.join(finding.agility_notes)}" if finding.agility_notes else ""
+                prims = (
+                    ", ".join(finding.vulnerable_primitives) if finding.vulnerable_primitives else "Metadata missing"
+                )
                 migration_plan.append(
                     f"[{finding.priority.value}] {finding.asset_id} ({finding.name}): "
-                    f"Migrate {', '.join(finding.vulnerable_primitives)} -> {finding.recommended_target} ({finding.nist_standard}).{agility_suffix}"
+                    f"Migrate {prims} -> {finding.recommended_target} ({finding.nist_standard}).{agility_suffix}"
                 )
 
         if not migration_plan:
@@ -528,29 +674,47 @@ class PQCAuditor:
 
     @classmethod
     def audit_file(cls, path: Path) -> PqcAuditReport:
-        """Auto-detect and audit a JSON inventory, PEM X.509 certificate, SAML XML, or raw JWT file."""
+        """Auto-detect and audit a JSON inventory, PEM cert chain, SAML XML, SSH pubkey, or JWT file."""
         if not path.exists():
             raise FileNotFoundError(f"PQC inventory file not found: {path}")
+        if path.stat().st_size > MAX_AUDIT_FILE_BYTES:
+            raise PqcAuditError(f"Artifact exceeds {MAX_AUDIT_FILE_BYTES} byte safety limit: {path}")
 
         suffix = path.suffix.lower()
         if suffix in (".pem", ".crt", ".cer"):
-            asset = cls.parse_x509_pem(path.read_bytes(), asset_id=path.stem.upper(), name=path.name)
-            return cls.audit_inventory([asset])
+            assets = cls.parse_x509_pem_chain(path.read_bytes(), asset_id=path.stem.upper(), name=path.name)
+            return cls.audit_inventory(assets)
         if suffix == ".xml":
-            asset = cls.parse_saml_xml(
-                path.read_text(encoding="utf-8"),
-                asset_id=path.stem.upper(),
-                name=path.name,
-            )
-            return cls.audit_inventory([asset])
+            try:
+                xml_text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as err:
+                raise PqcAuditError(f"File is not valid UTF-8 XML: {err}") from err
+            return cls.audit_inventory([cls.parse_saml_xml(xml_text, asset_id=path.stem.upper(), name=path.name)])
+        if suffix == ".pub":
+            try:
+                pub_text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as err:
+                raise PqcAuditError(f"File is not valid UTF-8 SSH key: {err}") from err
+            return cls.audit_inventory([cls.parse_ssh_pubkey(pub_text, asset_id=path.stem.upper(), name=path.name)])
         if suffix in (".jwt", ".txt"):
-            text = path.read_text(encoding="utf-8").strip()
-            asset = cls.parse_jwt_token(text, asset_id=path.stem.upper(), name=path.name)
-            return cls.audit_inventory([asset])
+            try:
+                text = path.read_text(encoding="utf-8").strip()
+            except UnicodeDecodeError as err:
+                raise PqcAuditError(f"File is not valid UTF-8 JWT: {err}") from err
+            return cls.audit_inventory([cls.parse_jwt_token(text, asset_id=path.stem.upper(), name=path.name)])
 
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise PqcAuditError(f"Malformed JSON inventory in {path}: {err}") from err
+
         items = raw["assets"] if isinstance(raw, dict) and "assets" in raw else raw
-        assets = [CryptoAssetMetadata.model_validate(item) for item in items]
+        if not isinstance(items, list):
+            raise PqcAuditError("JSON PQC inventory must be a list or an object with an 'assets' list.")
+        try:
+            assets = [CryptoAssetMetadata.model_validate(item) for item in items]
+        except ValidationError as err:
+            raise PqcAuditError(f"Invalid asset schema in {path}: {err}") from err
         return cls.audit_inventory(assets)
 
     @classmethod

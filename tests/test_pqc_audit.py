@@ -255,3 +255,96 @@ def test_cli_pqc_audit_missing_file_exits_2(tmp_path: Path, capsys: pytest.Captu
 
     assert exc.value.code == 2
     assert "not found" in capsys.readouterr().err
+
+
+def test_hardening_xxe_doctype_rejected_in_saml_xml() -> None:
+    from incident_triage_agent import PqcAuditError
+
+    xxe_xml = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
+    with pytest.raises(PqcAuditError, match="DOCTYPE or ENTITY"):
+        PQCAuditor.parse_saml_xml(xxe_xml)
+
+
+def test_hardening_malformed_inputs_raise_pqc_audit_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from incident_triage_agent import PqcAuditError
+
+    bad_jwt = tmp_path / "bad.jwt"
+    bad_jwt.write_text("not-a-jwt", encoding="utf-8")
+    with pytest.raises(PqcAuditError):
+        PQCAuditor.audit_file(bad_jwt)
+
+    bad_pem = tmp_path / "bad.pem"
+    bad_pem.write_text("not-a-pem", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main(["--pqc-audit", "--file", str(bad_pem)])
+    assert exc.value.code == 2
+    assert "[ERROR]" in capsys.readouterr().err
+
+
+def test_hardening_pem_chain_and_expired_cert(tmp_path: Path) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = dt.datetime.now(dt.UTC)
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf.example.com")]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "root.example.com")]))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=400))
+        .not_valid_after(now - dt.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    root = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "root.example.com")]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "root.example.com")]))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=10))
+        .not_valid_after(now + dt.timedelta(days=3650))
+        .sign(key, hashes.SHA256())
+    )
+    chain_path = tmp_path / "bundle.pem"
+    chain_path.write_bytes(
+        leaf.public_bytes(serialization.Encoding.PEM) + root.public_bytes(serialization.Encoding.PEM)
+    )
+    report = PQCAuditor.audit_file(chain_path)
+    assert report.total_assets == 2
+    assert report.findings[0].priority == MigrationPriority.CRITICAL
+    assert any("EXPIRED" in note for note in report.findings[0].agility_notes)
+
+
+def test_hardening_undersized_rsa_ssh_pubkey_code_signing_and_empty_metadata(tmp_path: Path) -> None:
+    weak_rsa = PQCAuditor.audit_asset(
+        CryptoAssetMetadata(
+            asset_id="RSA-WEAK",
+            name="Legacy 1536-bit Key",
+            kind=CryptoAssetKind.X509_CERT,
+            signature_algorithm="RSA-1536-SHA256",
+        )
+    )
+    assert weak_rsa.threat_vector == QuantumThreatVector.CLASSICAL_WEAK
+    assert "RSA-1536" in weak_rsa.vulnerable_primitives
+
+    pub_path = tmp_path / "id_rsa.pub"
+    pub_path.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7 user@host\n", encoding="utf-8")
+    pub_report = PQCAuditor.audit_file(pub_path)
+    assert pub_report.findings[0].kind == CryptoAssetKind.SSH_ENDPOINT
+    assert pub_report.findings[0].threat_vector == QuantumThreatVector.CLASSICAL_WEAK
+
+    cosign = PQCAuditor.audit_asset(
+        CryptoAssetMetadata(
+            asset_id="SIGN-01",
+            name="Container Cosign Key",
+            kind=CryptoAssetKind.CODE_SIGNING,
+            signature_algorithm="ECDSA-P256",
+        )
+    )
+    assert cosign.threat_vector == QuantumThreatVector.SHOR_ASYMMETRIC
+    assert "ML-DSA" in cosign.recommended_target
+
+    empty = PQCAuditor.audit_asset(
+        CryptoAssetMetadata(asset_id="EMPTY-01", name="Empty Asset", kind=CryptoAssetKind.X509_CERT)
+    )
+    assert empty.threat_vector == QuantumThreatVector.NONE
+    assert "Insufficient cryptographic metadata" in empty.rationale

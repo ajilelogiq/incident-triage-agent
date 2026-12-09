@@ -5,6 +5,7 @@ description = "Automated security investigation and telemetry correlation engine
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=43.0.0",
     "google-genai>=3.6.1",
     "pydantic>=2.10.0",
 ]

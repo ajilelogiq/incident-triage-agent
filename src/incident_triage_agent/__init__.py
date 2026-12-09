@@ -39,6 +39,7 @@ from incident_triage_agent.pqc_audit import (
     CryptoAssetKind,
     CryptoAssetMetadata,
     MigrationPriority,
+    PqcAuditError,
     PQCAuditor,
     PqcAuditReport,
     PqcFinding,
@@ -109,6 +110,7 @@ __all__ = [
     "SecretRedaction",
     # Milestone 6: Post-Quantum Cryptography (PQC) & Crypto-Agility Audit
     "PQCAuditor",
+    "PqcAuditError",
     "CryptoAssetKind",
     "CryptoAssetMetadata",
     "MigrationPriority",
@@ -237,7 +239,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pqc-audit",
         action="store_true",
-        help="Run the Post-Quantum Cryptography (PQC) & Crypto-Agility Readiness Audit (uses --file JSON if provided, else built-in sample inventory).",
+        help="Run the Post-Quantum Cryptography (PQC) & Crypto-Agility Readiness Audit (uses --file JSON/PEM/XML/JWT/PUB if provided, else built-in sample inventory).",
+    )
+    parser.add_argument(
+        "--pqc-target",
+        default=None,
+        help="Optional live TLS target (host or host:port) to probe and audit with --pqc-audit.",
     )
     parser.add_argument(
         "--normalize-only",
@@ -282,17 +289,20 @@ def main(argv: list[str] | None = None) -> None:
     """
     args = build_parser().parse_args(argv)
 
-    if args.pqc_audit:
+    if args.pqc_audit or args.pqc_target is not None:
         print("================================================================================")
         print("  INCIDENT TRIAGE AGENT - PQC & CRYPTO-AGILITY READINESS AUDIT")
         print("================================================================================\n")
         try:
-            report = (
-                PQCAuditor.audit_file(args.file)
-                if args.file is not None
-                else PQCAuditor.audit_inventory(PQCAuditor.DEFAULT_SAMPLE_ASSETS)
-            )
-        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError) as err:
+            if args.pqc_target is not None:
+                host, _, port_str = args.pqc_target.partition(":")
+                port = int(port_str) if port_str else 443
+                report = PQCAuditor.audit_inventory([PQCAuditor.probe_tls_endpoint(host, port=port)])
+            elif args.file is not None:
+                report = PQCAuditor.audit_file(args.file)
+            else:
+                report = PQCAuditor.audit_inventory(PQCAuditor.DEFAULT_SAMPLE_ASSETS)
+        except (FileNotFoundError, PqcAuditError, ValueError, OSError, UnicodeDecodeError) as err:
             print(f"[ERROR] {err}", file=sys.stderr)
             sys.exit(2)
         markdown_pqc = PQCAuditor.render_markdown(report)
