@@ -1,9 +1,15 @@
 """Tests for Milestone 6 Post-Quantum Cryptography (PQC) & Crypto-Agility Audit."""
 
+import base64
+import datetime as dt
 import json
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from incident_triage_agent import (
     CryptoAssetKind,
@@ -49,6 +55,8 @@ def test_legacy_saml_sha1_flags_classical_weak_and_critical() -> None:
         signature_algorithm="RSA-2048-SHA1",
         hash_algorithm="SHA-1",
         data_retention_years=2,
+        automated_rotation=False,
+        cert_validity_days=1095,
     )
     finding = PQCAuditor.audit_asset(asset)
 
@@ -57,6 +65,7 @@ def test_legacy_saml_sha1_flags_classical_weak_and_critical() -> None:
     assert finding.hndl_exposed is False
     assert "SHA-1" in finding.vulnerable_primitives
     assert "ML-DSA" in finding.recommended_target
+    assert len(finding.agility_notes) == 2
 
 
 def test_jwt_es256_flags_shor_without_hndl() -> None:
@@ -74,6 +83,35 @@ def test_jwt_es256_flags_shor_without_hndl() -> None:
     assert finding.hndl_exposed is False
     assert finding.threat_vector == QuantumThreatVector.SHOR_ASYMMETRIC
     assert finding.priority == MigrationPriority.HIGH
+
+
+def test_ssh_and_kms_envelope_flag_hndl_with_domain_targets() -> None:
+    ssh = CryptoAssetMetadata(
+        asset_id="SSH-01",
+        name="Bastion SSH",
+        kind=CryptoAssetKind.SSH_ENDPOINT,
+        key_exchange="curve25519-sha256",
+        signature_algorithm="ssh-ed25519",
+        data_retention_years=5,
+        automated_rotation=False,
+    )
+    kms = CryptoAssetMetadata(
+        asset_id="KMS-01",
+        name="Backup Envelope Key",
+        kind=CryptoAssetKind.KMS_ENVELOPE,
+        key_exchange="RSA-OAEP-2048",
+        symmetric_cipher="AES-256-GCM",
+        data_retention_years=10,
+    )
+    ssh_finding = PQCAuditor.audit_asset(ssh)
+    kms_finding = PQCAuditor.audit_asset(kms)
+
+    assert ssh_finding.hndl_exposed is True
+    assert "mlkem768x25519-sha256" in ssh_finding.recommended_target
+    assert len(ssh_finding.agility_notes) == 1
+    assert kms_finding.hndl_exposed is True
+    assert kms_finding.priority == MigrationPriority.CRITICAL
+    assert "ML-KEM-1024" in kms_finding.recommended_target
 
 
 def test_hybrid_tls_eliminates_hndl_and_reports_hybrid_transition() -> None:
@@ -117,21 +155,64 @@ def test_pure_pqc_asset_is_quantum_safe() -> None:
     assert finding.vulnerable_primitives == []
 
 
+def test_real_x509_pem_jwt_and_saml_xml_parsers(tmp_path: Path) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "api.example.com")])
+    now = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + dt.timedelta(days=730))
+        .sign(key, hashes.SHA256())
+    )
+    pem_path = tmp_path / "gateway.pem"
+    pem_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    pem_report = PQCAuditor.audit_file(pem_path)
+    assert pem_report.findings[0].kind == CryptoAssetKind.X509_CERT
+    assert "RSA-2048" in pem_report.findings[0].vulnerable_primitives[0]
+    assert any("730-day" in note for note in pem_report.findings[0].agility_notes)
+
+    jwt_header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).decode().rstrip("=")
+    jwt_payload = base64.urlsafe_b64encode(b'{"sub":"123"}').decode().rstrip("=")
+    jwt_path = tmp_path / "token.jwt"
+    jwt_path.write_text(f"{jwt_header}.{jwt_payload}.sig", encoding="utf-8")
+    jwt_report = PQCAuditor.audit_file(jwt_path)
+    assert jwt_report.findings[0].kind == CryptoAssetKind.JWT_TOKEN
+    assert "SIG:RS256" in jwt_report.findings[0].vulnerable_primitives
+
+    saml_path = tmp_path / "idp.xml"
+    saml_path.write_text(
+        '<EntityDescriptor xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
+        '<ds:SignatureMethod Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"/>'
+        '<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>'
+        "</EntityDescriptor>",
+        encoding="utf-8",
+    )
+    saml_report = PQCAuditor.audit_file(saml_path)
+    assert saml_report.findings[0].kind == CryptoAssetKind.SAML_ASSERTION
+    assert saml_report.findings[0].threat_vector == QuantumThreatVector.CLASSICAL_WEAK
+
+
 def test_default_inventory_and_markdown_rendering() -> None:
     report = PQCAuditor.audit_inventory(PQCAuditor.DEFAULT_SAMPLE_ASSETS)
 
-    assert report.total_assets == 5
-    assert report.hndl_exposed_count == 1
+    assert report.total_assets == 7
+    assert report.hndl_exposed_count == 3
     assert report.hybrid_count == 1
     assert report.quantum_safe_count == 1
-    assert report.vulnerable_count == 3
-    assert report.readiness_score_pct == 30.0
-    assert len(report.migration_plan) == 4
+    assert report.vulnerable_count == 5
+    assert report.readiness_score_pct == 21.4
+    assert len(report.migration_plan) == 6
 
     md = PQCAuditor.render_markdown(report)
     assert "# Post-Quantum Cryptography (PQC) & Crypto-Agility Audit" in md
     assert "Prioritized NIST PQC Migration Plan" in md
-    assert "AST-TLS-01" in md
+    assert "AST-SSH-01" in md
+    assert "AST-KMS-01" in md
 
 
 def test_cli_pqc_audit_with_file_and_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
