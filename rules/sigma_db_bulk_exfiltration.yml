@@ -1,0 +1,30 @@
+title: Sensitive Database Bulk Export and Exfiltration
+id: 7a9f2d41-6b3e-4c1a-9d8f-1e2a3b4c5d03
+status: experimental
+description: Detects bulk SQL queries (SELECT *) targeting sensitive billing, payment, customer, or credential tables returning large row counts.
+author: A.J. Mitchell
+date: 2026-12-08
+references:
+    - https://attack.mitre.org/techniques/T1048/
+    - https://attack.mitre.org/techniques/T1567/
+tags:
+    - attack.exfiltration
+    - attack.t1048
+    - attack.t1567
+logsource:
+    category: database
+    product: sql
+    service: query_audit
+detection:
+    selection:
+        query_text|contains: SELECT *
+        table_accessed|contains:
+            - billing
+            - payment
+            - customer
+            - credential
+        rows_returned|gte: 1000
+    condition: selection
+falsepositives:
+    - Approved quarterly financial reconciliation exports from designated reporting hosts
+level: critical

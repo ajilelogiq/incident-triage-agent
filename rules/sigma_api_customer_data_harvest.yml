@@ -1,0 +1,35 @@
+title: API Bulk Customer Data Harvest and Enumeration
+id: 7a9f2d41-6b3e-4c1a-9d8f-1e2a3b4c5d02
+status: experimental
+description: Detects high-volume REST API responses on sensitive customer endpoints or automated rate-limit/authorization probing indicative of token abuse and data harvesting.
+author: A.J. Mitchell
+date: 2026-12-08
+references:
+    - https://attack.mitre.org/techniques/T1530/
+    - https://attack.mitre.org/techniques/T1528/
+tags:
+    - attack.exfiltration
+    - attack.t1530
+    - attack.t1528
+logsource:
+    category: api
+    product: api_gateway
+    service: rest
+detection:
+    selection_bulk_harvest:
+        method: GET
+        endpoint|contains:
+            - /customers
+            - /billing
+            - /users
+        status_code: 200
+        payload_size_bytes|gte: 500000
+    selection_abuse_probe:
+        status_code:
+            - 401
+            - 403
+            - 429
+    condition: 1 of selection_*
+falsepositives:
+    - Authorized paginated customer export jobs run by scheduled ETL workers
+level: high

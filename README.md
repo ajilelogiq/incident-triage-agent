@@ -30,10 +30,16 @@ This engine ingests raw telemetry into strict Pydantic v2 models, sorts events i
           └───────────────────────┼───────────────────────┘
                                   ▼
                 ┌──────────────────────────────────┐
-                │     Milestone 1: LogNormalizer   │
+                │    Milestone 1: LogNormalizer   │
                 │  - Pydantic v2 Schema Validation │
                 │  - Dead-Letter Quarantine Queue  │
                 │  - Timsort Chronological Sorting │
+                └─────────────────┬────────────────┘
+                                  ▼
+                ┌──────────────────────────────────┐
+                │    Milestone 5: PromptGuard     │
+                │  - OWASP LLM01 Injection Screen  │
+                │  - OWASP LLM06 Secret Redaction  │
                 └─────────────────┬────────────────┘
                                   ▼
                 ┌──────────────────────────────────┐
@@ -52,10 +58,10 @@ This engine ingests raw telemetry into strict Pydantic v2 models, sorts events i
                 └─────────────────┬────────────────┘
                                   ▼
                 ┌──────────────────────────────────┐
-                │    Forensic Incident Brief       │
-                │  - Markdown Executive Summary    │
-                │  - Chronological Attack Timeline │
-                │  - Prioritized P0/P1/P2 Actions  │
+                │    Milestone 6 & 7: Audit/Sigma  │
+                │  - PQC Readiness & TLS Probe     │
+                │  - Portable Sigma YAML Rules     │
+                │  - Purple-Team Brief Alignment   │
                 └─────────────────┬────────────────┘
                                   ▼
                 ┌──────────────────────────────────┐
@@ -88,8 +94,20 @@ This engine ingests raw telemetry into strict Pydantic v2 models, sorts events i
 
 ### 4. Live Gemini Structured-Output Adapter & CLI (`--file`, `--live`) (Milestone 4)
 - **Live Gemini Interactions API (`llm.py`):** Implements `LLMCallable` via the official `google-genai` SDK (`client.interactions.create` with `response_format` JSON Schema), validating model responses directly into `IncidentBrief`.
-- **Real Telemetry Ingestion (`--file`):** Supports `.json` and streaming `.jsonl` telemetry captures from disk alongside `--incident-id`, `--lenient`, and `--output`.
+- **Real Telemetry Ingestion (`--file`):** Supports `.json` and streaming `.jsonl` telemetry captures from disk alongside `--incident-id`, `--lenient`, `--normalize-only`, `--dedup`, and `--output`.
 - **CI-Safe Testing:** Unit tests mock the Gemini client so CI runs with zero API keys, while local `--live` runs use a Google AI Studio `GEMINI_API_KEY` (see `.env.example`).
+
+### 5. Input-Side PromptGuard Defense (`--block-injections`) (Milestone 5)
+- **OWASP LLM01 (Prompt Injection):** Detects and neutralizes indirect prompt injection payloads embedded inside untrusted telemetry strings, wrapping records inside explicit `<untrusted_telemetry_data>` trust boundaries.
+- **OWASP LLM06 (Sensitive Information Disclosure):** Automatically redacts API keys, bearer tokens, and embedded credentials before telemetry ever reaches the LLM prompt.
+
+### 6. Post-Quantum Cryptography (PQC) & Crypto-Agility Audit (`--pqc-audit`, `--pqc-target`) (Milestone 6)
+- **Quantum Threat Modeling (`pqc_audit.py`):** Evaluates cryptographic assets and live TLS endpoints (`--pqc-target host:port`) against Harvest-Now-Decrypt-Later (`HNDL`), Shor's algorithm, and Grover's algorithm risks.
+- **NIST Migration Planning:** Generates readiness scores and concrete upgrade paths to `FIPS 203` (`ML-KEM`), `FIPS 204` (`ML-DSA`), and `AES-256-GCM`.
+
+### 7. Portable Sigma Detection Rules & Purple-Team Alignment (`--sigma`) (Milestone 7)
+- **Portable Sigma YAML Rules (`rules/`):** Covers credential stuffing / anomalous OAuth grants (`T1110`, `T1528`), API customer data harvesting (`T1528`, `T1530`), and sensitive database bulk exfiltration (`T1048`, `T1567`).
+- **Purple-Team Verification (`sigma.py`):** Evaluates Sigma rules directly against normalized telemetry and cross-checks MITRE techniques, IOCs, and affected assets against correlated `IncidentBrief` outputs. See [docs/security_ai_portfolio_brief.md](docs/security_ai_portfolio_brief.md).
 
 ---
 
@@ -152,6 +170,16 @@ uv run incident-triage-agent --live --file path/to/telemetry.jsonl
 # Simulate a hallucinated IOC to compare strict blocking vs. --lenient strikethrough
 uv run incident-triage-agent --simulate-hallucination
 uv run incident-triage-agent --simulate-hallucination --lenient
+
+# Abort on indirect prompt injection (OWASP LLM01)
+uv run incident-triage-agent --block-injections
+
+# Run Post-Quantum Cryptography (PQC) readiness audit or probe a live TLS endpoint
+uv run incident-triage-agent --pqc-audit
+uv run incident-triage-agent --pqc-target example.com:443
+
+# Evaluate portable Sigma YAML detection rules and verify IncidentBrief alignment
+uv run incident-triage-agent --sigma
 ```
 
 ### 2. Run the Automated 10-Scenario Evaluation Suite & Scorecard
@@ -163,9 +191,9 @@ uv run incident-triage-agent --eval
 uv run incident-triage-agent --eval --live
 ```
 
-### 3. Run the Unit Test Suite (54 Passing Tests)
+### 3. Run the Unit Test Suite (104 Passing Tests)
 ```bash
-# Runs full pytest test suite across schemas, normalizer, guardrails, correlator, llm, and evals
+# Runs full pytest test suite across schemas, normalizer, guardrails, correlator, llm, prompt_guard, pqc_audit, sigma, and evals
 uv run pytest
 ```
 

@@ -64,6 +64,18 @@ from incident_triage_agent.schemas import (
     TelemetryEvent,
     parse_and_validate_telemetry,
 )
+from incident_triage_agent.sigma import (
+    DEFAULT_RULES_DIR,
+    SigmaBriefAlignment,
+    SigmaEngine,
+    SigmaLogSource,
+    SigmaParseError,
+    SigmaRule,
+    SigmaRuleMatch,
+    SigmaScanReport,
+    load_sigma_rules,
+    parse_sigma_yaml,
+)
 
 __all__ = [
     # Milestone 1: Ingestion, Schemas & Normalization
@@ -118,6 +130,17 @@ __all__ = [
     "PqcFinding",
     "PqcReadinessStatus",
     "QuantumThreatVector",
+    # Milestone 7: Sigma Detection Rules & Purple-Team Alignment
+    "DEFAULT_RULES_DIR",
+    "SigmaEngine",
+    "SigmaRule",
+    "SigmaLogSource",
+    "SigmaRuleMatch",
+    "SigmaScanReport",
+    "SigmaBriefAlignment",
+    "SigmaParseError",
+    "load_sigma_rules",
+    "parse_sigma_yaml",
 ]
 
 DEFAULT_SYNTHETIC_STREAM: list[dict] = [
@@ -257,6 +280,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deduplicate identical telemetry events during normalization.",
     )
     parser.add_argument(
+        "--sigma",
+        action="store_true",
+        help="Evaluate portable Sigma YAML rules against telemetry and verify alignment with IncidentBrief.",
+    )
+    parser.add_argument(
+        "--rules-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing Sigma .yml/.yaml rules (default: repo rules/ directory).",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         type=Path,
@@ -383,6 +417,26 @@ def main(argv: list[str] | None = None) -> None:
     if summary["clean_events"] == 0:
         print("[ERROR] No valid telemetry events remained after normalization.", file=sys.stderr)
         sys.exit(1)
+
+    if args.sigma:
+        try:
+            sigma_engine = SigmaEngine(rules_dir=args.rules_dir)
+            sigma_report = sigma_engine.evaluate_events(normalizer.timeline)
+            sigma_correlator = IncidentCorrelator(
+                normalizer=normalizer,
+                llm_caller=llm_caller,
+                incident_id=args.incident_id,
+                block_prompt_injections=args.block_injections,
+            )
+            brief, _ = sigma_correlator.generate_brief(strict_guardrails=not args.lenient)
+            SigmaEngine.map_to_incident_brief(sigma_report, brief)
+        except (FileNotFoundError, SigmaParseError, ValueError, OSError) as err:
+            print(f"[ERROR] {err}", file=sys.stderr)
+            sys.exit(2)
+        markdown_sigma = sigma_report.render_markdown()
+        print("\n" + markdown_sigma)
+        _write_optional_output(args.output, markdown_sigma)
+        sys.exit(0)
 
     print(f"\n[2] Executing Correlation Engine ({engine_label}) across normalized timeline...")
     active_caller = llm_caller
