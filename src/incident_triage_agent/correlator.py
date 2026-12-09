@@ -267,7 +267,14 @@ Synthesize the timeline into:
         iocs: set[str] = set()
         affected_assets: set[str] = set()
         actions: list[PrioritizedAction] = []
+        seen_action_keys: set[tuple[ActionPriority, str, str]] = set()
         severity = IncidentSeverity.LOW
+
+        def _add_action(action: PrioritizedAction) -> None:
+            key = (action.priority, action.target, action.owner)
+            if key not in seen_action_keys:
+                seen_action_keys.add(key)
+                actions.append(action)
 
         # Detect whether this is a full multi-stage chain vs single domain attack
         has_auth = len(auth_events) > 0
@@ -286,83 +293,87 @@ Synthesize the timeline into:
         ]
 
         if failed_auth:
-            first_fail = failed_auth[0]
-            stages.append(
-                AttackStage(
-                    stage_number=len(stages) + 1,
-                    timestamp=first_fail.timestamp,
-                    stage_title="Credential Abuse & MFA Bypass Attempt",
-                    description=(
-                        f"Observed {len(failed_auth)} failed authentication attempt(s) for principal '{first_fail.user_id}'. "
-                        f"Failed challenge action '{first_fail.action.value}' originated from {first_fail.source_ip} "
-                        f"({first_fail.geo_location}). Reason: {first_fail.failure_reason or 'MFA denial'}."
-                    ),
-                    evidence=f"AuthEvent: action={first_fail.action.value} success=False user={first_fail.user_id} ip={first_fail.source_ip}",
-                    source_ip=first_fail.source_ip,
-                    actor=first_fail.user_id,
-                    mitre=MitreAttackMapping(
-                        tactic="Credential Access",
-                        technique_id="T1110.003",
-                        technique_name="Brute Force: Password Spraying / MFA Fatigue",
-                    ),
+            failed_by_user: dict[str, list[AuthEvent]] = {}
+            for ev in failed_auth:
+                failed_by_user.setdefault(ev.user_id, []).append(ev)
+                iocs.add(ev.source_ip)
+                iocs.add(ev.user_id)
+                affected_assets.add(ev.user_id)
+
+            for user_id, user_fails in failed_by_user.items():
+                first_fail = user_fails[0]
+                stages.append(
+                    AttackStage(
+                        stage_number=len(stages) + 1,
+                        timestamp=first_fail.timestamp,
+                        stage_title="Credential Abuse & MFA Bypass Attempt",
+                        description=(
+                            f"Observed {len(user_fails)} failed authentication attempt(s) for principal '{user_id}'. "
+                            f"Failed challenge action '{first_fail.action.value}' originated from {first_fail.source_ip} "
+                            f"({first_fail.geo_location}). Reason: {first_fail.failure_reason or 'MFA denial'}."
+                        ),
+                        evidence=f"AuthEvent: action={first_fail.action.value} success=False user={user_id} ip={first_fail.source_ip}",
+                        source_ip=first_fail.source_ip,
+                        actor=user_id,
+                        mitre=MitreAttackMapping(
+                            tactic="Credential Access",
+                            technique_id="T1110.003",
+                            technique_name="Brute Force: Password Spraying / MFA Fatigue",
+                        ),
+                    )
                 )
-            )
-            for f in failed_auth:
-                iocs.add(f.source_ip)
-            iocs.add(first_fail.user_id)
-            affected_assets.add(first_fail.user_id)
 
         if successful_grants:
-            grant = successful_grants[0]
-            tech_id = "T1078.004"
-            tech_name = "Valid Accounts: Cloud Accounts"
-            stage_title = "Suspicious Token Grant / Geographic Inconsistency"
+            for grant in successful_grants:
+                tech_id = "T1078.004"
+                tech_name = "Valid Accounts: Cloud Accounts"
+                stage_title = "Suspicious Token Grant / Geographic Inconsistency"
 
-            if grant.action == AuthAction.SAML_ASSERTION:
-                tech_id = "T1078"
-                tech_name = "Valid Accounts: SAML Federation Manipulation"
-                stage_title = "SAML Assertion Manipulation & Privilege Escalation"
+                if grant.action == AuthAction.SAML_ASSERTION:
+                    tech_id = "T1078"
+                    tech_name = "Valid Accounts: SAML Federation Manipulation"
+                    stage_title = "SAML Assertion Manipulation & Privilege Escalation"
 
-            stages.append(
-                AttackStage(
-                    stage_number=len(stages) + 1,
-                    timestamp=grant.timestamp,
-                    stage_title=stage_title,
-                    description=(
-                        f"Successful {grant.action.value} for principal '{grant.user_id}' from origin {grant.source_ip} "
-                        f"({grant.geo_location}). High-risk anomaly following prior authentication challenges."
-                    ),
-                    evidence=f"AuthEvent: action={grant.action.value} success=True user={grant.user_id} ip={grant.source_ip} geo={grant.geo_location}",
-                    source_ip=grant.source_ip,
-                    actor=grant.user_id,
-                    mitre=MitreAttackMapping(
-                        tactic="Initial Access",
-                        technique_id=tech_id,
-                        technique_name=tech_name,
-                    ),
+                stages.append(
+                    AttackStage(
+                        stage_number=len(stages) + 1,
+                        timestamp=grant.timestamp,
+                        stage_title=stage_title,
+                        description=(
+                            f"Successful {grant.action.value} for principal '{grant.user_id}' from origin {grant.source_ip} "
+                            f"({grant.geo_location}). High-risk anomaly following prior authentication challenges."
+                        ),
+                        evidence=f"AuthEvent: action={grant.action.value} success=True user={grant.user_id} ip={grant.source_ip} geo={grant.geo_location}",
+                        source_ip=grant.source_ip,
+                        actor=grant.user_id,
+                        mitre=MitreAttackMapping(
+                            tactic="Initial Access",
+                            technique_id=tech_id,
+                            technique_name=tech_name,
+                        ),
+                    )
                 )
-            )
-            iocs.add(grant.source_ip)
-            iocs.add(grant.user_id)
-            affected_assets.add(grant.user_id)
-            severity = IncidentSeverity.HIGH
+                iocs.add(grant.source_ip)
+                iocs.add(grant.user_id)
+                affected_assets.add(grant.user_id)
+                severity = IncidentSeverity.HIGH
 
-            actions.append(
-                PrioritizedAction(
-                    priority=ActionPriority.P0_IMMEDIATE,
-                    action=f"Revoke all active OAuth tokens and terminate sessions for principal '{grant.user_id}'",
-                    target=grant.user_id,
-                    owner="SecOps / IAM Engineering",
+                _add_action(
+                    PrioritizedAction(
+                        priority=ActionPriority.P0_IMMEDIATE,
+                        action=f"Revoke all active OAuth tokens and terminate sessions for principal '{grant.user_id}'",
+                        target=grant.user_id,
+                        owner="SecOps / IAM Engineering",
+                    )
                 )
-            )
-            actions.append(
-                PrioritizedAction(
-                    priority=ActionPriority.P0_IMMEDIATE,
-                    action=f"Implement WAF / Perimeter block on adversary origin IP '{grant.source_ip}'",
-                    target=grant.source_ip,
-                    owner="Network Security Operations",
+                _add_action(
+                    PrioritizedAction(
+                        priority=ActionPriority.P0_IMMEDIATE,
+                        action=f"Implement WAF / Perimeter block on adversary origin IP '{grant.source_ip}'",
+                        target=grant.source_ip,
+                        owner="Network Security Operations",
+                    )
                 )
-            )
 
         # ----------------------------------------------------------------------
         # Pattern 2: API Route Probing, Rate-Limit Evasion & Bulk Harvesting
@@ -417,7 +428,7 @@ Synthesize the timeline into:
             if severity != IncidentSeverity.CRITICAL:
                 severity = IncidentSeverity.HIGH
 
-            actions.append(
+            _add_action(
                 PrioritizedAction(
                     priority=ActionPriority.P1_HIGH,
                     action=f"Invalidate API key '{api_ev.api_key_id}' and audit customer data accessed via {api_ev.endpoint}",
@@ -464,7 +475,7 @@ Synthesize the timeline into:
             affected_assets.add(db_ev.table_accessed)
             affected_assets.add(db_ev.service_account)
 
-            actions.append(
+            _add_action(
                 PrioritizedAction(
                     priority=ActionPriority.P0_IMMEDIATE,
                     action=f"Lock database privileges for service account '{db_ev.service_account}' and isolate host '{db_ev.source_ip}'",
@@ -479,7 +490,7 @@ Synthesize the timeline into:
             stage.stage_number = idx
 
         # Strategic Action Item
-        actions.append(
+        _add_action(
             PrioritizedAction(
                 priority=ActionPriority.P2_MEDIUM,
                 action="Deploy mandatory hardware FIDO2/WebAuthn tokens for all admin principals and restrict service account query scopes",

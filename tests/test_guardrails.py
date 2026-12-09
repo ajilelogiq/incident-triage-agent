@@ -222,3 +222,70 @@ def test_hallucinated_table_asset_caught(sample_telemetry, valid_brief):
         guardrails.audit(bad_brief, strict=True)
 
     assert "secret_passwords.hashes" in str(exc_info.value)
+
+
+def test_hallucinated_non_ip_ioc_caught_and_quarantined(sample_telemetry, valid_brief):
+    guardrails = DeterministicGuardrails(sample_telemetry)
+    bad_brief = valid_brief.model_copy(deep=True)
+    bad_brief.observed_iocs.append("phantom_admin@corp.example")
+
+    audit = guardrails.audit(bad_brief, strict=False)
+    assert audit.passed is False
+    assert "phantom_admin@corp.example" in audit.quarantined_iocs
+    assert "phantom_admin@corp.example" not in audit.verified_iocs
+
+    with pytest.raises(HallucinationViolationError) as exc_info:
+        guardrails.audit(bad_brief, strict=True)
+    assert "phantom_admin@corp.example" in str(exc_info.value)
+
+
+def test_hallucinated_ipv6_ioc_caught(sample_telemetry, valid_brief):
+    guardrails = DeterministicGuardrails(sample_telemetry)
+    bad_brief = valid_brief.model_copy(deep=True)
+    bad_brief.observed_iocs.append("2001:db8::99")
+
+    with pytest.raises(HallucinationViolationError) as exc_info:
+        guardrails.audit(bad_brief, strict=True)
+    assert "2001:db8::99" in str(exc_info.value)
+
+
+def test_naive_stage_timestamp_normalized_and_out_of_order_caught(sample_telemetry, valid_brief):
+    guardrails = DeterministicGuardrails(sample_telemetry)
+    naive_brief = valid_brief.model_copy(deep=True)
+    naive_brief.attack_timeline[0].timestamp = datetime(2026, 11, 14, 14, 15, 10)  # naive
+    audit = guardrails.audit(naive_brief, strict=True)
+    assert audit.passed is True
+
+    out_of_order = valid_brief.model_copy(deep=True)
+    out_of_order.attack_timeline[0].timestamp = datetime(2026, 11, 14, 14, 24, 15, tzinfo=UTC)
+    out_of_order.attack_timeline[1].timestamp = datetime(2026, 11, 14, 14, 15, 10, tzinfo=UTC)
+    with pytest.raises(HallucinationViolationError) as exc_info:
+        guardrails.audit(out_of_order, strict=True)
+    assert "out of chronological order" in str(exc_info.value)
+
+
+def test_hallucinated_containment_action_target_caught(sample_telemetry, valid_brief):
+    guardrails = DeterministicGuardrails(sample_telemetry)
+    bad_brief = valid_brief.model_copy(deep=True)
+    bad_brief.containment_actions.append(
+        PrioritizedAction(
+            priority=ActionPriority.P0_IMMEDIATE,
+            action="Block external DNS",
+            target="1.1.1.1",
+            owner="NetSec",
+        )
+    )
+    bad_brief.containment_actions.append(
+        PrioritizedAction(
+            priority=ActionPriority.P0_IMMEDIATE,
+            action="Lock executive account",
+            target="cfo@corp.example",
+            owner="IAM",
+        )
+    )
+
+    audit = guardrails.audit(bad_brief, strict=False)
+    assert audit.passed is False
+    assert len(audit.violations) == 2
+    assert any("1.1.1.1" in v for v in audit.violations)
+    assert any("cfo@corp.example" in v for v in audit.violations)

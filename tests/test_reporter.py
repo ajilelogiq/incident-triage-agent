@@ -111,3 +111,9 @@ def test_render_markdown_with_quarantined_ioc(sample_brief):
     assert "FAILED (1 Violations Detected)" in md
     assert "QUARANTINED: Not observed in source telemetry" in md
     assert "~~`192.0.2.100`~~" in md
+
+
+def test_render_markdown_without_audit_shows_not_audited(sample_brief):
+    md = ForensicReporter.render_markdown(brief=sample_brief, audit_result=None)
+    assert "`NOT AUDITED`" in md
+    assert "PASSED (Zero Hallucinations)" not in md

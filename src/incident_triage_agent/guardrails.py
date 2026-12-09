@@ -9,7 +9,7 @@ database tables directly against ground-truth telemetry ingested by LogNormalize
 import ipaddress
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
 from incident_triage_agent.models import IncidentBrief
 from incident_triage_agent.schemas import (
@@ -62,6 +62,37 @@ class DeterministicGuardrails:
     """
 
     IP_REGEX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    _ENTITY_PREFIXES = ("key_", "svc-", "sk_", "api_")
+
+    @staticmethod
+    def _to_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    @classmethod
+    def _extract_valid_ips(cls, text: str) -> list[str]:
+        """Extracts valid IPv4 and IPv6 addresses from a text string, normalized via ipaddress."""
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _try_add(candidate: str) -> None:
+            try:
+                normalized = str(ipaddress.ip_address(candidate))
+            except ValueError:
+                return
+            if normalized not in seen:
+                seen.add(normalized)
+                found.append(normalized)
+
+        for match in cls.IP_REGEX.findall(text):
+            _try_add(match)
+
+        for token in re.split(r"[\s,;()\[\]{}'\"]+", text.strip()):
+            if ":" in token:
+                _try_add(token)
+
+        return found
 
     def __init__(self, timeline: list[TelemetryEvent]) -> None:
         self.ground_truth = self._extract_ground_truth(timeline)
@@ -147,45 +178,50 @@ class DeterministicGuardrails:
         # 1. Audit Observed IOCs
         for ioc in brief.observed_iocs:
             ioc_clean = ioc.strip()
-            # Check for embedded IP addresses in the IOC string
-            ip_matches = self.IP_REGEX.findall(ioc_clean)
-            if ip_matches:
-                for found_ip in ip_matches:
-                    try:
-                        ipaddress.ip_address(found_ip)
-                        is_ip = True
-                    except ValueError:
-                        is_ip = False
+            extracted_ips = self._extract_valid_ips(ioc_clean)
+            if extracted_ips:
+                has_unobserved_ip = False
+                for found_ip in extracted_ips:
+                    if found_ip not in self.ground_truth.ips:
+                        msg = f"Hallucinated IP in IOC: '{found_ip}' cited in '{ioc_clean}' was never observed in telemetry."
+                        violations.append(msg)
+                        has_unobserved_ip = True
 
-                    if is_ip:
-                        if found_ip in self.ground_truth.ips:
-                            if ioc_clean not in verified_iocs:
-                                verified_iocs.append(ioc_clean)
-                        else:
-                            msg = f"Hallucinated IP in IOC: '{found_ip}' cited in '{ioc_clean}' was never observed in telemetry."
-                            violations.append(msg)
-                            quarantined_iocs.append(ioc_clean)
+                if has_unobserved_ip:
+                    if ioc_clean not in quarantined_iocs:
+                        quarantined_iocs.append(ioc_clean)
+                else:
+                    if ioc_clean not in verified_iocs:
+                        verified_iocs.append(ioc_clean)
             else:
-                # Non-IP IOCs (e.g. usernames, key hashes, tokens)
-                # Verify if it references known actors or assets
-                is_grounded = any(actor in ioc_clean for actor in self.ground_truth.all_actors) or any(
-                    tbl in ioc_clean for tbl in self.ground_truth.tables
+                # Non-IP IOCs (e.g. usernames, API keys, service accounts, tables, endpoints)
+                is_grounded = (
+                    any(actor in ioc_clean for actor in self.ground_truth.all_actors)
+                    or any(tbl in ioc_clean for tbl in self.ground_truth.tables)
+                    or any(ep in ioc_clean for ep in self.ground_truth.endpoints)
                 )
 
                 if is_grounded:
-                    verified_iocs.append(ioc_clean)
+                    if ioc_clean not in verified_iocs:
+                        verified_iocs.append(ioc_clean)
                 else:
-                    # Generic IOC tag or check for ungrounded entity
-                    verified_iocs.append(ioc_clean)
+                    violations.append(f"Hallucinated or ungrounded IOC: '{ioc_clean}' was never observed in telemetry.")
+                    if ioc_clean not in quarantined_iocs:
+                        quarantined_iocs.append(ioc_clean)
 
         # 2. Audit Timeline Stages
+        prev_stage_ts: datetime | None = None
         for stage in brief.attack_timeline:
             # Audit stage origin IP
             if stage.source_ip:
                 clean_stage_ip = stage.source_ip.strip()
+                try:
+                    clean_stage_ip = str(ipaddress.ip_address(clean_stage_ip))
+                except ValueError:
+                    pass
                 if clean_stage_ip not in self.ground_truth.ips:
                     violations.append(
-                        f"Stage {stage.stage_number} ('{stage.stage_title}') cites fabricated source_ip: '{clean_stage_ip}'"
+                        f"Stage {stage.stage_number} ('{stage.stage_title}') cites fabricated source_ip: '{stage.source_ip.strip()}'"
                     )
 
             # Audit stage actor
@@ -196,16 +232,22 @@ class DeterministicGuardrails:
                         f"Stage {stage.stage_number} ('{stage.stage_title}') cites unobserved actor: '{clean_actor}'"
                     )
 
-            # Audit stage timestamp window
+            # Audit stage timestamp window & chronological order
+            stage_ts = self._to_utc(stage.timestamp)
             if self.ground_truth.earliest_timestamp and self.ground_truth.latest_timestamp:
-                if (
-                    stage.timestamp < self.ground_truth.earliest_timestamp
-                    or stage.timestamp > self.ground_truth.latest_timestamp
-                ):
+                earliest = self._to_utc(self.ground_truth.earliest_timestamp)
+                latest = self._to_utc(self.ground_truth.latest_timestamp)
+                if stage_ts < earliest or stage_ts > latest:
                     violations.append(
-                        f"Stage {stage.stage_number} timestamp {stage.timestamp.isoformat()} falls outside observed telemetry window "
-                        f"({self.ground_truth.earliest_timestamp.isoformat()} to {self.ground_truth.latest_timestamp.isoformat()})"
+                        f"Stage {stage.stage_number} timestamp {stage_ts.isoformat()} falls outside observed telemetry window "
+                        f"({earliest.isoformat()} to {latest.isoformat()})"
                     )
+            if prev_stage_ts is not None and stage_ts < prev_stage_ts:
+                violations.append(
+                    f"Stage {stage.stage_number} timestamp {stage_ts.isoformat()} is out of chronological order "
+                    f"(preceded by {prev_stage_ts.isoformat()})"
+                )
+            prev_stage_ts = stage_ts
 
         # 3. Audit Affected Assets (Actors, Endpoints, Database tables, IPs)
         for asset in brief.affected_assets:
@@ -235,6 +277,36 @@ class DeterministicGuardrails:
                 violations.append(f"Affected asset cites unobserved endpoint entity: '{clean_asset}'")
             else:
                 violations.append(f"Affected asset cites unobserved entity: '{clean_asset}'")
+
+        # 4. Audit Containment Action Targets
+        for action in brief.containment_actions:
+            clean_target = action.target.strip()
+            target_ips = self._extract_valid_ips(clean_target)
+            if target_ips:
+                for found_ip in target_ips:
+                    if found_ip not in self.ground_truth.ips:
+                        violations.append(f"Containment action '{action.action}' targets unobserved IP: '{found_ip}'")
+                continue
+
+            looks_like_entity = (
+                "@" in clean_target
+                or "/" in clean_target
+                or ("." in clean_target and " " not in clean_target)
+                or clean_target.startswith(self._ENTITY_PREFIXES)
+            )
+            if looks_like_entity:
+                is_known = (
+                    clean_target in self.ground_truth.all_actors
+                    or clean_target in self.ground_truth.endpoints
+                    or clean_target in self.ground_truth.tables
+                    or any(actor in clean_target for actor in self.ground_truth.all_actors)
+                    or any(ep in clean_target for ep in self.ground_truth.endpoints)
+                    or any(tbl in clean_target for tbl in self.ground_truth.tables)
+                )
+                if not is_known:
+                    violations.append(
+                        f"Containment action '{action.action}' targets unobserved entity: '{clean_target}'"
+                    )
 
         passed = len(violations) == 0
 

@@ -9,7 +9,13 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 class IncidentSeverity(str, Enum):
@@ -44,6 +50,11 @@ class AttackStage(BaseModel):
     source_ip: str | None = Field(default=None, description="Observed origin IP for this stage")
     actor: str | None = Field(default=None, description="User, API key, or service account involved")
     mitre: MitreAttackMapping | None = Field(default=None, description="Associated MITRE technique")
+
+    @field_validator("timestamp", mode="after")
+    @classmethod
+    def _normalize_timestamp_utc(cls, value: datetime) -> datetime:
+        return _ensure_utc(value)
 
 
 class PrioritizedAction(BaseModel):
@@ -96,3 +107,8 @@ class IncidentBrief(BaseModel):
         default_factory=lambda: datetime.now(UTC),
         description="Generation timestamp in UTC",
     )
+
+    @field_validator("created_at", mode="after")
+    @classmethod
+    def _normalize_created_at_utc(cls, value: datetime) -> datetime:
+        return _ensure_utc(value)

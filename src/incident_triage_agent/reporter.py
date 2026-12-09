@@ -37,8 +37,11 @@ class ForensicReporter:
         sev_label = severity_badges.get(brief.severity, f"[{brief.severity.value}]")
         created_str = brief.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
 
-        guardrail_status = "PASSED (Zero Hallucinations)"
-        if audit_result and not audit_result.passed:
+        if audit_result is None:
+            guardrail_status = "NOT AUDITED"
+        elif audit_result.passed:
+            guardrail_status = "PASSED (Zero Hallucinations)"
+        else:
             guardrail_status = f"FAILED ({len(audit_result.violations)} Violations Detected)"
 
         md: list[str] = [

@@ -145,3 +145,62 @@ def test_correlator_custom_llm_caller(multi_stage_normalizer):
     assert brief.incident_id == "INC-LLM-001"
     assert brief.severity == IncidentSeverity.HIGH
     assert audit.passed is True
+
+
+def test_correlator_multi_actor_auth_and_deduplicated_actions():
+    normalizer = LogNormalizer()
+    normalizer.ingest_dicts(
+        [
+            {
+                "category": "auth",
+                "timestamp": "2026-11-14T14:15:10Z",
+                "user_id": "alice@corp.example",
+                "source_ip": "203.0.113.10",
+                "action": "mfa_challenge",
+                "success": False,
+                "geo_location": "São Paulo, BR",
+            },
+            {
+                "category": "auth",
+                "timestamp": "2026-11-14T14:16:10Z",
+                "user_id": "bob@corp.example",
+                "source_ip": "203.0.113.11",
+                "action": "mfa_challenge",
+                "success": False,
+                "geo_location": "Frankfurt, DE",
+            },
+            {
+                "category": "api",
+                "timestamp": "2026-11-14T14:17:00Z",
+                "api_key_id": "key_live_dup",
+                "method": "GET",
+                "endpoint": "/v1/customers",
+                "status_code": 200,
+                "response_time_ms": 12.0,
+                "payload_size_bytes": 600000,
+                "source_ip": "198.51.100.7",
+            },
+            {
+                "category": "api",
+                "timestamp": "2026-11-14T14:18:00Z",
+                "api_key_id": "key_live_dup",
+                "method": "GET",
+                "endpoint": "/v1/customers",
+                "status_code": 200,
+                "response_time_ms": 14.0,
+                "payload_size_bytes": 700000,
+                "source_ip": "198.51.100.7",
+            },
+        ]
+    )
+
+    correlator = IncidentCorrelator(normalizer=normalizer, incident_id="INC-MULTI-001")
+    brief, audit = correlator.generate_brief(strict_guardrails=True)
+
+    assert audit.passed is True
+    assert "alice@corp.example" in brief.observed_iocs
+    assert "bob@corp.example" in brief.observed_iocs
+    assert "alice@corp.example" in brief.affected_assets
+    assert "bob@corp.example" in brief.affected_assets
+    api_actions = [a for a in brief.containment_actions if a.target == "key_live_dup"]
+    assert len(api_actions) == 1
