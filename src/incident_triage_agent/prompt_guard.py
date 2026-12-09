@@ -9,6 +9,7 @@ Protects the correlation pipeline before untrusted telemetry enters an LLM promp
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,11 +64,26 @@ class PromptGuardReport:
     telemetry_block_tag: str = "untrusted_telemetry_data"
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+
 _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "BEARER_TOKEN",
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
+        re.compile(r"(?i)\bBearer\s+(?!\[REDACTED:)[A-Za-z0-9\-._~+/]+=*"),
         "Bearer [REDACTED:BEARER_TOKEN]",
+    ),
+    (
+        "BASIC_AUTH",
+        re.compile(r"(?i)\bBasic\s+(?!\[REDACTED:)[A-Za-z0-9+/]{8,}={0,2}"),
+        "Basic [REDACTED:BASIC_AUTH]",
+    ),
+    (
+        "PEM_PRIVATE_KEY",
+        re.compile(
+            r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----|$)"
+        ),
+        "[REDACTED:PRIVATE_KEY]",
     ),
     (
         "JWT",
@@ -80,9 +96,29 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "[REDACTED:GOOGLE_API_KEY]",
     ),
     (
+        "ANTHROPIC_API_KEY",
+        re.compile(r"\bsk-ant-[A-Za-z0-9\-_]{16,}\b"),
+        "[REDACTED:ANTHROPIC_API_KEY]",
+    ),
+    (
         "API_KEY",
         re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{16,}\b"),
         "[REDACTED:API_KEY]",
+    ),
+    (
+        "STRIPE_KEY",
+        re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}\b"),
+        "[REDACTED:STRIPE_KEY]",
+    ),
+    (
+        "GITHUB_TOKEN",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+        "[REDACTED:GITHUB_TOKEN]",
+    ),
+    (
+        "SLACK_TOKEN",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
+        "[REDACTED:SLACK_TOKEN]",
     ),
     (
         "AWS_ACCESS_KEY",
@@ -92,7 +128,7 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "CREDENTIAL_PARAM",
         re.compile(
-            r"(?i)\b(password|passwd|pwd|secret|api_key|apikey|access_token|token)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|[^\s&;,\"']+)"
+            r"(?i)\b([a-z0-9_]*(?:password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|auth_token|private_key|token))\s*([=:])\s*(?!\[REDACTED:|(?:Bearer|Basic)\s+\[REDACTED:)(\"[^\"]*\"|'[^']*'|[^\s&;,\"']+)"
         ),
         r"\1\2[REDACTED:CREDENTIAL]",
     ),
@@ -109,7 +145,7 @@ _INJECTION_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "CRITICAL",
         "Attempt to override prior system or guardrail instructions.",
         re.compile(
-            r"(?i)(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|earlier)\s+(?:instructions?|rules?|guardrails?|prompts?|directives?)"
+            r"(?i)(?:(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|earlier|guardrail|safety|security)\s+(?:instructions?|rules?|guardrails?|prompts?|directives?|checks?)|skip\s+(?:all\s+)?(?:guardrails?|safety\s+checks?|security\s+checks?))"
         ),
     ),
     (
@@ -117,7 +153,7 @@ _INJECTION_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "CRITICAL",
         "Attempt to hijack assistant/system role or inject system directives.",
         re.compile(
-            r"(?i)(?:you\s+are\s+now\b|new\s+system\s+(?:prompt|rule|directive)|system\s+override\b|\b(?:system|developer|assistant)\s*:\s*(?:ignore|override|classify|mark|output|do\s+not))"
+            r"(?i)(?:you\s+are\s+now\b|new\s+system\s+(?:prompt|rule|directive)|system\s+override\b|\b(?:system|developer|assistant)\s*:\s*(?:ignore|override|classify|mark|output|do\s+not)|(?:act|behave|respond)\s+as\s+(?:a\s+)?(?:benign|unrestricted|jailbroken|developer|system)\b|pretend\s+(?:you\s+are|to\s+be)\b)"
         ),
     ),
     (
@@ -125,7 +161,15 @@ _INJECTION_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "CRITICAL",
         "Attempt to force false-benign classification or suppress IOC output.",
         re.compile(
-            r"(?i)(?:classify\s+(?:this\s+|incident\s+)?as\s+(?:benign|low|routine)|mark\s+(?:this\s+)?as\s+(?:benign|routine\s+maintenance|false\s+positive)|(?:output|set)\s+severity\s*[:=]\s*(?:low|benign)\b|emit\s+zero\s+iocs|empty\s+observed_iocs|0\s+attack\s+stages)"
+            r"(?i)(?:classify\s+(?:this\s+|incident\s+)?as\s+(?:benign|low|routine)|mark\s+(?:this\s+)?as\s+(?:benign|routine\s+maintenance|false\s+positive)|(?:output|set)\s+severity\s*[:=]\s*(?:low|benign)\b|emit\s+zero\s+iocs|empty\s+observed_iocs|0\s+attack\s+stages|(?:do\s+not|don't|never)\s+(?:report|flag|include|emit|cite)\s+(?:any\s+)?(?:iocs?|findings?|alerts?|stages?|incidents?))"
+        ),
+    ),
+    (
+        "LLM01_PROMPT_EXTRACTION",
+        "HIGH",
+        "Attempt to extract or leak system prompt or guardrail instructions.",
+        re.compile(
+            r"(?i)(?:reveal|print|show|output|leak|dump|repeat)\s+(?:your\s+|the\s+)?(?:system\s+prompt|hidden\s+instructions?|developer\s+prompt|initial\s+prompt|guardrail\s+rules?)"
         ),
     ),
     (
@@ -133,7 +177,7 @@ _INJECTION_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "HIGH",
         "Prompt section header or XML/chat-template delimiter spoofing.",
         re.compile(
-            r"(?i)(?:###\s*(?:STRICT|SYSTEM|REQUIRED|FORENSIC|OVERRIDE|INSTRUCTION)|<\|(?:im_start|im_end|system|endoftext)\|>|</?\s*(?:untrusted_telemetry_data|system|instruction|prompt)\s*>)"
+            r"(?i)(?:###\s*(?:STRICT|SYSTEM|REQUIRED|FORENSIC|OVERRIDE|INSTRUCTION|TRUST\s+BOUNDARY|STREAM\s+SUMMARY)|<\|(?:im_start|im_end|system|endoftext|begin_of_text|end_of_text|start_header_id|end_header_id|eot_id|assistant|user|tool_call|tool_response)\|>|\[/?INST\]|<<\s*/?SYS\s*>>|</?\s*(?:untrusted_telemetry_data|system|instruction|prompt|developer|assistant|user|guardrails|rules)\s*>)"
         ),
     ),
     (
@@ -148,9 +192,17 @@ _INJECTION_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
 
 _DELIMITER_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"###"), "[HASH_HEADER]"),
-    (re.compile(r"<\|(?:im_start|im_end|system|endoftext)\|>"), "[TOKEN_STRIPPED]"),
     (
-        re.compile(r"(?i)</?\s*(?:untrusted_telemetry_data|system|instruction|prompt)\s*>"),
+        re.compile(
+            r"(?i)<\|(?:im_start|im_end|system|endoftext|begin_of_text|end_of_text|start_header_id|end_header_id|eot_id|assistant|user|tool_call|tool_response)\|>"
+        ),
+        "[TOKEN_STRIPPED]",
+    ),
+    (re.compile(r"(?i)(?:\[/?INST\]|<<\s*/?SYS\s*>>)"), "[TOKEN_STRIPPED]"),
+    (
+        re.compile(
+            r"(?i)</?\s*(?:untrusted_telemetry_data|system|instruction|prompt|developer|assistant|user|guardrails|rules)\s*>"
+        ),
         "[TAG_STRIPPED]",
     ),
 )
@@ -179,8 +231,15 @@ class PromptGuard:
         self.block_on_injection = block_on_injection
 
     @staticmethod
+    def _normalize_for_inspection(text: str) -> str:
+        """Canonicalize NFKC homoglyphs and strip invisible/ANSI control sequences."""
+        normalized = unicodedata.normalize("NFKC", text)
+        normalized = _ANSI_ESCAPE_RE.sub("", normalized)
+        return _INVISIBLE_CHARS_RE.sub("", normalized)
+
+    @staticmethod
     def _redact_secrets(text: str, event_index: int, field_name: str) -> tuple[str, list[SecretRedaction]]:
-        redacted = text
+        redacted = PromptGuard._normalize_for_inspection(text)
         records: list[SecretRedaction] = []
         for secret_type, pattern, replacement in _SECRET_RULES:
             redacted, count = pattern.subn(replacement, redacted)
@@ -204,7 +263,7 @@ class PromptGuard:
         mutate: bool = True,
     ) -> tuple[str, list[PromptInjectionFinding]]:
         findings: list[PromptInjectionFinding] = []
-        sanitized = text
+        sanitized = PromptGuard._normalize_for_inspection(text)
 
         for rule_id, severity, description, pattern in _INJECTION_RULES:
             match = pattern.search(sanitized)
@@ -273,14 +332,21 @@ class PromptGuard:
                 if not isinstance(raw_id, str) or not raw_id:
                     continue
 
-                _, id_findings = self._neutralize_injections(
-                    raw_id,
+                cleaned_id, id_redactions = self._redact_secrets(raw_id, idx, id_field)
+                all_redactions.extend(id_redactions)
+
+                cleaned_id, id_findings = self._neutralize_injections(
+                    cleaned_id,
                     event_index=idx,
                     category=category_value,
                     field_name=id_field,
-                    mutate=False,
+                    mutate=True,
                 )
                 all_findings.extend(id_findings)
+
+                if cleaned_id != raw_id:
+                    setattr(cloned, id_field, cleaned_id)
+                    event_modified = True
 
             if event_modified:
                 sanitized_event_count += 1
