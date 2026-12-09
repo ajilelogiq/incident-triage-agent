@@ -23,9 +23,16 @@ class LogNormalizer:
     sorted timelines suitable for downstream forensic correlation and LLM analysis.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, deduplicate: bool = False) -> None:
         self.timeline: list[TelemetryEvent] = []
         self.quarantine: list[dict[str, Any]] = []
+        self.deduplicate = deduplicate
+        self._seen_keys: set[str] = set()
+
+    @staticmethod
+    def _event_fingerprint(event: TelemetryEvent) -> str:
+        """Canonical JSON fingerprint used for optional event deduplication."""
+        return event.model_dump_json()
 
     def ingest_dicts(self, raw_events: list[dict[str, Any]]) -> "LogNormalizer":
         """
@@ -43,7 +50,14 @@ class LogNormalizer:
         for bad in quarantined:
             bad["event_index"] = start_idx + (bad.get("event_index", 1) - 1)
 
-        self.timeline.extend(clean)
+        if self.deduplicate:
+            for ev in clean:
+                fp = self._event_fingerprint(ev)
+                if fp not in self._seen_keys:
+                    self._seen_keys.add(fp)
+                    self.timeline.append(ev)
+        else:
+            self.timeline.extend(clean)
         self.quarantine.extend(quarantined)
         return self
 
@@ -135,6 +149,23 @@ class LogNormalizer:
         self.timeline.sort(key=lambda ev: ev.timestamp, reverse=reverse)
         return self.timeline
 
+    def deduplicate_timeline(self) -> int:
+        """
+        Removes duplicate events from the current timeline in-place while preserving order.
+        Returns the number of duplicate events removed.
+        """
+        unique: list[TelemetryEvent] = []
+        seen: set[str] = set()
+        for ev in self.timeline:
+            fp = self._event_fingerprint(ev)
+            if fp not in seen:
+                seen.add(fp)
+                unique.append(ev)
+        removed = len(self.timeline) - len(unique)
+        self.timeline = unique
+        self._seen_keys = seen
+        return removed
+
     def to_timeline_dicts(self) -> list[dict[str, Any]]:
         """
         Serializes the clean timeline into Pydantic-validated dictionaries
@@ -147,6 +178,14 @@ class LogNormalizer:
         Exports the sorted timeline as formatted JSON string ready for LLM prompt context.
         """
         return json.dumps(self.to_timeline_dicts(), indent=indent)
+
+    def to_quarantine_dicts(self) -> list[dict[str, Any]]:
+        """Returns a copy of all quarantined dead-letter records for auditor inspection."""
+        return [dict(item) for item in self.quarantine]
+
+    def to_quarantine_json(self, indent: int = 2) -> str:
+        """Exports quarantined dead-letter records as a formatted JSON string."""
+        return json.dumps(self.to_quarantine_dicts(), indent=indent, default=str)
 
     def summary(self) -> dict[str, Any]:
         """
@@ -180,3 +219,4 @@ class LogNormalizer:
         """Resets the normalizer timeline and quarantine buffers."""
         self.timeline.clear()
         self.quarantine.clear()
+        self._seen_keys.clear()

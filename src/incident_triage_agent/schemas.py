@@ -7,11 +7,14 @@ Enforces strict data types and validation using Pydantic v2 for:
 3. Database Query Logs (DbQueryEvent)
 """
 
-from datetime import datetime
+import ipaddress
+from datetime import UTC, datetime
 from enum import Enum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class EventCategory(str, Enum):
@@ -34,19 +37,37 @@ class AuthAction(str, Enum):
     PASSWORD_RESET = "password_reset"
 
 
-class AuthEvent(BaseModel):
+class _BaseTelemetryEvent(BaseModel):
+    """Shared UTC timestamp and IP address normalization for all telemetry schemas."""
+
+    timestamp: datetime = Field(description="ISO 8601 timestamp of the event (normalized to UTC)")
+    source_ip: str = Field(description="Originating IPv4 or IPv6 address")
+
+    @field_validator("timestamp", mode="after")
+    @classmethod
+    def _normalize_timestamp_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    @field_validator("source_ip", mode="after")
+    @classmethod
+    def _validate_ip_address(cls, value: str) -> str:
+        ip_obj = ipaddress.ip_address(value.strip())
+        return str(ip_obj)
+
+
+class AuthEvent(_BaseTelemetryEvent):
     """
     Tracks authentication attempts, SAML federation assertions,
     MFA challenges, and credential activity across enterprise IdPs.
     """
 
     category: Literal[EventCategory.AUTH] = EventCategory.AUTH
-    timestamp: datetime = Field(description="ISO 8601 timestamp of the auth event")
-    user_id: str = Field(description="User or principal identifier (e.g., admin@corp.example)")
-    source_ip: str = Field(description="Originating IP address")
+    user_id: NonEmptyStr = Field(description="User or principal identifier (e.g., admin@corp.example)")
     action: AuthAction = Field(description="Specific auth action performed")
     success: bool = Field(description="Whether the auth attempt succeeded")
-    geo_location: str = Field(description="Geographic location of origin (e.g., 'Dallas, TX, US')")
+    geo_location: NonEmptyStr = Field(description="Geographic location of origin (e.g., 'Dallas, TX, US')")
     mfa_method: str | None = Field(default=None, description="MFA method used (e.g., 'push', 'totp', 'sms')")
     failure_reason: str | None = Field(default=None, description="Reason for failure if success is False")
 
@@ -64,21 +85,19 @@ class HttpMethod(str, Enum):
     PATCH = "PATCH"
 
 
-class ApiCallEvent(BaseModel):
+class ApiCallEvent(_BaseTelemetryEvent):
     """
     Tracks REST API traffic for abuse detection, rate-limit evasion,
     enumeration attempts, and unauthorized data access.
     """
 
     category: Literal[EventCategory.API] = EventCategory.API
-    timestamp: datetime = Field(description="ISO 8601 timestamp of API request")
-    api_key_id: str = Field(description="Hashed or masked identifier of the API key used")
+    api_key_id: NonEmptyStr = Field(description="Hashed or masked identifier of the API key used")
     method: HttpMethod = Field(description="HTTP method (GET, POST, etc.)")
-    endpoint: str = Field(description="API route accessed (e.g., '/v1/customers')")
-    status_code: int = Field(description="HTTP status code (200, 401, 403, 429, 500)")
-    response_time_ms: float = Field(description="Server processing time in milliseconds")
-    payload_size_bytes: int = Field(description="Size of payload in bytes")
-    source_ip: str = Field(description="Originating client IP address")
+    endpoint: NonEmptyStr = Field(description="API route accessed (e.g., '/v1/customers')")
+    status_code: int = Field(ge=100, le=599, description="HTTP status code (100-599)")
+    response_time_ms: float = Field(ge=0.0, description="Server processing time in milliseconds")
+    payload_size_bytes: int = Field(ge=0, description="Size of payload in bytes")
 
 
 # ==============================================================================
@@ -86,20 +105,18 @@ class ApiCallEvent(BaseModel):
 # ==============================================================================
 
 
-class DbQueryEvent(BaseModel):
+class DbQueryEvent(_BaseTelemetryEvent):
     """
     Tracks SQL queries for exfiltration detection, off-hours access,
     and anomalous service-account activity.
     """
 
     category: Literal[EventCategory.DATABASE] = EventCategory.DATABASE
-    timestamp: datetime = Field(description="ISO 8601 timestamp of SQL execution")
-    service_account: str = Field(description="Database user or service account executing the query")
-    query_text: str = Field(description="Sanitized SQL query string")
-    table_accessed: str = Field(description="Primary table or view queried")
-    rows_returned: int = Field(description="Count of rows returned by query")
-    duration_ms: float = Field(description="Query execution duration in milliseconds")
-    source_ip: str = Field(description="App server or host IP originating the query")
+    service_account: NonEmptyStr = Field(description="Database user or service account executing the query")
+    query_text: NonEmptyStr = Field(description="Sanitized SQL query string")
+    table_accessed: NonEmptyStr = Field(description="Primary table or view queried")
+    rows_returned: int = Field(ge=0, description="Count of rows returned by query")
+    duration_ms: float = Field(ge=0.0, description="Query execution duration in milliseconds")
 
 
 # Discriminated union of all telemetry event types
@@ -121,6 +138,17 @@ def parse_and_validate_telemetry(raw_events: list[dict]) -> tuple[list[Telemetry
     quarantined_events: list[dict] = []
 
     for idx, raw in enumerate(raw_events, 1):
+        if not isinstance(raw, dict):
+            quarantined_events.append(
+                {
+                    "event_index": idx,
+                    "category": "unknown",
+                    "raw_payload": raw,
+                    "error_details": f"Expected event dict, got {type(raw).__name__}",
+                }
+            )
+            continue
+
         cat = raw.get("category")
         try:
             if cat == EventCategory.AUTH or cat == "auth":

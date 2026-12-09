@@ -178,3 +178,37 @@ class TestLogNormalizerTimelineAndSummary:
         normalizer.clear()
         assert len(normalizer.timeline) == 0
         assert len(normalizer.quarantine) == 0
+
+    def test_mixed_naive_and_aware_timestamps_sort_without_error(self, sample_auth_raw, sample_api_raw):
+        naive_auth = {**sample_auth_raw, "timestamp": "2026-11-14T14:15:10"}
+        offset_api = {**sample_api_raw, "timestamp": "2026-11-14T08:20:30-06:00"}  # 14:20:30Z
+
+        normalizer = LogNormalizer()
+        normalizer.ingest_dicts([offset_api, naive_auth])
+        normalizer.sort_timeline()
+
+        assert isinstance(normalizer.timeline[0], AuthEvent)
+        assert isinstance(normalizer.timeline[1], ApiCallEvent)
+        assert normalizer.timeline[0].timestamp < normalizer.timeline[1].timestamp
+        assert normalizer.summary()["timeline_start"] == "2026-11-14T14:15:10+00:00"
+
+    def test_quarantine_export_and_deduplication(self, sample_auth_raw, sample_api_raw):
+        bad_record = {"category": "auth", "timestamp": "not-valid"}
+        normalizer = LogNormalizer(deduplicate=True)
+        normalizer.ingest_dicts([sample_auth_raw, sample_auth_raw, bad_record, sample_api_raw])
+
+        assert len(normalizer.timeline) == 2
+        assert len(normalizer.quarantine) == 1
+
+        quarantine_json = normalizer.to_quarantine_json()
+        parsed_q = json.loads(quarantine_json)
+        assert len(parsed_q) == 1
+        assert parsed_q[0]["category"] == "auth"
+
+        # Also verify explicit deduplicate_timeline() on non-dedup normalizer
+        dup_norm = LogNormalizer()
+        dup_norm.ingest_dicts([sample_auth_raw, sample_auth_raw, sample_api_raw])
+        assert len(dup_norm.timeline) == 3
+        removed = dup_norm.deduplicate_timeline()
+        assert removed == 1
+        assert len(dup_norm.timeline) == 2

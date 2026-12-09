@@ -3,6 +3,7 @@ Incident Triage Agent: Automated Security Telemetry Correlation & Triage Engine.
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -237,6 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the Post-Quantum Cryptography (PQC) & Crypto-Agility Readiness Audit (uses --file JSON if provided, else built-in sample inventory).",
     )
     parser.add_argument(
+        "--normalize-only",
+        action="store_true",
+        help="Run Milestone 1 ingestion/normalization only and emit normalized timeline + quarantine JSON.",
+    )
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="Deduplicate identical telemetry events during normalization.",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         type=Path,
@@ -307,24 +318,42 @@ def main(argv: list[str] | None = None) -> None:
         print(f"\n[FAILURE] {scorecard.total_scenarios - scorecard.passed_scenarios} scenario(s) failed.\n")
         sys.exit(1)
 
-    print("================================================================================")
-    print(f"  INCIDENT TRIAGE AGENT - TELEMETRY TRIAGE ({engine_label})")
-    print("================================================================================")
+    if not args.normalize_only:
+        print("================================================================================")
+        print(f"  INCIDENT TRIAGE AGENT - TELEMETRY TRIAGE ({engine_label})")
+        print("================================================================================")
 
-    normalizer = LogNormalizer()
+    normalizer = LogNormalizer(deduplicate=args.dedup)
     if args.file is not None:
         try:
             normalizer.ingest_file(args.file)
         except FileNotFoundError as err:
             print(f"[ERROR] {err}", file=sys.stderr)
             sys.exit(2)
-        print(f"\n[1] Ingested telemetry from {args.file}...")
+        if not args.normalize_only:
+            print(f"\n[1] Ingested telemetry from {args.file}...")
     else:
-        print(f"\n[1] Ingesting {len(DEFAULT_SYNTHETIC_STREAM)} raw telemetry events (multi-source + noise)...")
+        if not args.normalize_only:
+            print(f"\n[1] Ingesting {len(DEFAULT_SYNTHETIC_STREAM)} raw telemetry events (multi-source + noise)...")
         normalizer.ingest_dicts(DEFAULT_SYNTHETIC_STREAM)
 
     normalizer.sort_timeline()
     summary = normalizer.summary()
+
+    if args.normalize_only:
+        payload = json.dumps(
+            {
+                "summary": summary,
+                "timeline": normalizer.to_timeline_dicts(),
+                "quarantine": normalizer.to_quarantine_dicts(),
+            },
+            indent=2,
+            default=str,
+        )
+        print(payload)
+        _write_optional_output(args.output, payload)
+        sys.exit(0)
+
     print(f"    - Clean Valid Events:        {summary['clean_events']}")
     print(f"    - Quarantined Dead-Letter:   {summary['quarantined_events']}")
     print(f"    - Timeline Window:           {summary['timeline_start']} -> {summary['timeline_end']}")

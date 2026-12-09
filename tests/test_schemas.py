@@ -182,3 +182,75 @@ class TestTelemetryQuarantineLoop:
 
         assert quarantined[1]["event_index"] == 4
         assert "validation error" in quarantined[1]["error_details"].lower()
+
+    def test_non_dict_elements_in_stream_are_quarantined(self):
+        raw_events = [
+            "bare-string-entry",
+            12345,
+            {
+                "category": "auth",
+                "timestamp": "2026-11-14T14:15:10",  # naive timestamp
+                "user_id": "admin@example.com",
+                "source_ip": "2001:db8::1",
+                "action": "login",
+                "success": True,
+                "geo_location": "US",
+            },
+        ]
+        clean, quarantined = parse_and_validate_telemetry(raw_events)  # type: ignore[arg-type]
+
+        assert len(clean) == 1
+        assert clean[0].timestamp.tzinfo == UTC
+        assert clean[0].source_ip == "2001:db8::1"
+        assert len(quarantined) == 2
+        assert "Expected event dict, got str" in quarantined[0]["error_details"]
+        assert "Expected event dict, got int" in quarantined[1]["error_details"]
+
+
+class TestSchemaHardeningBounds:
+    def test_invalid_ip_address_raises(self):
+        with pytest.raises(ValidationError):
+            AuthEvent.model_validate(
+                {
+                    "timestamp": "2026-11-14T14:15:10Z",
+                    "user_id": "user@example.com",
+                    "source_ip": "not-an-ip",
+                    "action": "login",
+                    "success": True,
+                    "geo_location": "US",
+                }
+            )
+
+    def test_whitespace_only_identifier_raises(self):
+        with pytest.raises(ValidationError):
+            DbQueryEvent.model_validate(
+                {
+                    "timestamp": "2026-11-14T14:24:15Z",
+                    "service_account": "   ",
+                    "query_text": "SELECT 1;",
+                    "table_accessed": "dual",
+                    "rows_returned": 1,
+                    "duration_ms": 1.0,
+                    "source_ip": "10.0.4.15",
+                }
+            )
+
+    def test_api_status_code_and_negative_metrics_raise(self):
+        base = {
+            "timestamp": "2026-11-14T14:20:30Z",
+            "api_key_id": "key_live_99482fa8",
+            "method": "GET",
+            "endpoint": "/v1/customers",
+            "status_code": 200,
+            "response_time_ms": 10.0,
+            "payload_size_bytes": 100,
+            "source_ip": "198.51.100.7",
+        }
+        with pytest.raises(ValidationError):
+            ApiCallEvent.model_validate({**base, "status_code": 99})
+        with pytest.raises(ValidationError):
+            ApiCallEvent.model_validate({**base, "status_code": 600})
+        with pytest.raises(ValidationError):
+            ApiCallEvent.model_validate({**base, "response_time_ms": -1.0})
+        with pytest.raises(ValidationError):
+            ApiCallEvent.model_validate({**base, "payload_size_bytes": -5})

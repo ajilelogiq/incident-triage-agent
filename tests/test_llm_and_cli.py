@@ -173,3 +173,27 @@ def test_cli_simulate_hallucination_lenient_strikes_through(capsys):
     out = capsys.readouterr().out
     assert "✅ `198.51.100.7`" in out
     assert "⚠️ ~~`185.220.101.5`~~" in out
+
+
+def test_cli_normalize_only_and_dedup(tmp_path, capsys):
+    telemetry_file = tmp_path / "dup.jsonl"
+    event = {
+        "category": "auth",
+        "timestamp": "2026-11-14T14:15:10Z",
+        "user_id": "svc-admin@corp.example",
+        "source_ip": "203.0.113.42",
+        "action": "mfa_challenge",
+        "success": False,
+        "geo_location": "São Paulo, BR",
+    }
+    telemetry_file.write_text(f"{json.dumps(event)}\n{json.dumps(event)}\n{{bad json}}\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--file", str(telemetry_file), "--normalize-only", "--dedup"])
+
+    assert exc.value.code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["clean_events"] == 1
+    assert payload["summary"]["quarantined_events"] == 1
+    assert len(payload["timeline"]) == 1
+    assert len(payload["quarantine"]) == 1
