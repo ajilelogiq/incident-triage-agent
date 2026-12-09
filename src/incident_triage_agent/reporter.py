@@ -7,6 +7,7 @@ into standardized, executive-ready Markdown briefs for SecOps escalations.
 
 from incident_triage_agent.guardrails import GuardrailAuditResult
 from incident_triage_agent.models import ActionPriority, IncidentBrief, IncidentSeverity
+from incident_triage_agent.prompt_guard import PromptGuardReport
 
 
 class ForensicReporter:
@@ -22,6 +23,7 @@ class ForensicReporter:
         brief: IncidentBrief,
         audit_result: GuardrailAuditResult | None = None,
         telemetry_summary: dict | None = None,
+        prompt_guard_report: PromptGuardReport | None = None,
     ) -> str:
         """
         Renders an IncidentBrief into an executive-ready Markdown report.
@@ -51,18 +53,35 @@ class ForensicReporter:
             f"| **Triage Timestamp** | {created_str} |",
             f"| **Confidence Score** | {brief.confidence_score * 100:.1f}% |",
             f"| **Deterministic Guardrails** | `{guardrail_status}` |",
-            "",
-            "---",
-            "",
-            "## 1. Executive Summary & Blast Radius",
-            "",
-            brief.executive_summary.strip(),
-            "",
-            "### Blast Radius Assessment",
-            brief.blast_radius.strip(),
-            "",
-            "### Impacted Assets & Principals",
         ]
+
+        if prompt_guard_report is not None:
+            if prompt_guard_report.injection_detected:
+                pg_status = (
+                    f"ALERT ({len(prompt_guard_report.findings)} Injection Attempt(s) Neutralized, "
+                    f"{prompt_guard_report.redacted_secret_count} Secret(s) Redacted)"
+                )
+            elif prompt_guard_report.redacted_secret_count > 0:
+                pg_status = f"CLEAN ({prompt_guard_report.redacted_secret_count} Secret(s) Redacted)"
+            else:
+                pg_status = "CLEAN (Zero Injections, Zero Secrets Exposed)"
+            md.append(f"| **Input Security (PromptGuard)** | `{pg_status}` |")
+
+        md.extend(
+            [
+                "",
+                "---",
+                "",
+                "## 1. Executive Summary & Blast Radius",
+                "",
+                brief.executive_summary.strip(),
+                "",
+                "### Blast Radius Assessment",
+                brief.blast_radius.strip(),
+                "",
+                "### Impacted Assets & Principals",
+            ]
+        )
 
         for asset in brief.affected_assets:
             md.append(f"- `{asset}`")
@@ -189,6 +208,25 @@ class ForensicReporter:
                 md.append(f"❌ **Deterministic Guardrail Audit: Flagged {len(audit_result.violations)} Violations:**")
                 for v in audit_result.violations:
                     md.append(f"  - {v}")
+
+        if prompt_guard_report is not None:
+            md.append("")
+            if prompt_guard_report.injection_detected:
+                md.append("> [!WARNING]")
+                md.append(
+                    f"> **PromptGuard Input Screening Alert:** Detected and neutralized {len(prompt_guard_report.findings)} "
+                    f"indirect prompt injection attempt(s) across telemetry inputs (secrets redacted: {prompt_guard_report.redacted_secret_count})."
+                )
+                for finding in prompt_guard_report.findings:
+                    md.append(
+                        f"> - Event #{finding.event_index} (`{finding.category}.{finding.field_name}`) — "
+                        f"`{finding.rule_id}` [{finding.severity}]: {finding.description}"
+                    )
+            else:
+                md.append(
+                    f"✅ **PromptGuard Input Screening: Clean.** Telemetry wrapped in `<{prompt_guard_report.telemetry_block_tag}>` trust boundary "
+                    f"(secrets redacted: {prompt_guard_report.redacted_secret_count})."
+                )
 
         md.append("")
         return "\n".join(md)

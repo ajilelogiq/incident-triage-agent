@@ -33,6 +33,13 @@ from incident_triage_agent.models import (
     PrioritizedAction,
 )
 from incident_triage_agent.normalizer import LogNormalizer
+from incident_triage_agent.prompt_guard import (
+    PromptGuard,
+    PromptGuardReport,
+    PromptInjectionError,
+    PromptInjectionFinding,
+    SecretRedaction,
+)
 from incident_triage_agent.reporter import ForensicReporter
 from incident_triage_agent.schemas import (
     ApiCallEvent,
@@ -81,6 +88,12 @@ __all__ = [
     "DEFAULT_GEMINI_MODEL",
     "build_parser",
     "main",
+    # Milestone 5: Input-Side PromptGuard Defense (OWASP LLM01 / LLM06)
+    "PromptGuard",
+    "PromptGuardReport",
+    "PromptInjectionError",
+    "PromptInjectionFinding",
+    "SecretRedaction",
 ]
 
 DEFAULT_SYNTHETIC_STREAM: list[dict] = [
@@ -195,6 +208,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inject a phantom IP ('185.220.101.5') before guardrail audit to compare strict vs. --lenient.",
     )
     parser.add_argument(
+        "--block-injections",
+        action="store_true",
+        help="Abort triage with PromptInjectionError if PromptGuard detects indirect prompt injection in telemetry.",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         type=Path,
@@ -296,9 +314,13 @@ def main(argv: list[str] | None = None) -> None:
         normalizer=normalizer,
         llm_caller=active_caller,
         incident_id=args.incident_id,
+        block_prompt_injections=args.block_injections,
     )
     try:
         brief, audit = correlator.generate_brief(strict_guardrails=not args.lenient)
+    except PromptInjectionError as err:
+        print(f"\n[PROMPTGUARD BLOCKED] {err}", file=sys.stderr)
+        sys.exit(1)
     except HallucinationViolationError as err:
         print(f"\n[GUARDRAIL BLOCKED] {err}", file=sys.stderr)
         sys.exit(1)
@@ -314,12 +336,16 @@ def main(argv: list[str] | None = None) -> None:
     print(f"    - Ground Truth Actors:       {sorted(list(correlator.guardrails.ground_truth.all_actors))}")
     print(f"    - Ground Truth Tables:       {sorted(list(correlator.guardrails.ground_truth.tables))}")
     print(f"    - Violations Detected:       {len(audit.violations)}")
+    if correlator.prompt_guard_report is not None:
+        pg = correlator.prompt_guard_report
+        print(f"    - PromptGuard Injections:    {len(pg.findings)} (secrets redacted: {pg.redacted_secret_count})")
 
     print("\n[4] Generating Standardized Markdown Forensic Incident Brief:\n")
     markdown_report = ForensicReporter.render_markdown(
         brief=brief,
         audit_result=audit,
         telemetry_summary=summary,
+        prompt_guard_report=correlator.prompt_guard_report,
     )
     print(markdown_report)
     _write_optional_output(args.output, markdown_report)
